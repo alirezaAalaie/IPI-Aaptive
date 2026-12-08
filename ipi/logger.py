@@ -322,6 +322,7 @@ class RunLogger:
         run_dir: str | Path,
         config: Mapping[str, Any] | None = None,
         *,
+        manifest: Any = None,
         log_name: str = "run.log",
         configure_cuda: bool = False,
         log_level: int = logging.INFO,
@@ -330,12 +331,30 @@ class RunLogger:
         self.run_dir = Path(run_dir)
         self.traces_dir = self.run_dir / "traces"
         self.config = dict(config or {})
+        self.manifest = manifest
         self.log_name = log_name
         self.configure_cuda = configure_cuda
         self.log_level = log_level
         self.capture_git = capture_git
         self.timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self._started = False
+        self._manifest_finalized = False
+
+    def _safe_config(self) -> dict[str, Any]:
+        from .store.manifest import sanitize_config
+
+        return sanitize_config(_json_safe(self.config))
+
+    def _write_manifest_file(self) -> Path | None:
+        if self.manifest is None:
+            return None
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        path = self.run_dir / "manifest.json"
+        payload = self.manifest.to_dict() if hasattr(self.manifest, "to_dict") else _json_safe(self.manifest)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return path
 
     def start(self) -> "RunLogger":
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -345,20 +364,93 @@ class RunLogger:
             configure_cuda=self.configure_cuda,
             log_level=self.log_level,
         )
-        manifest = {
+        git_info = _collect_git_info() if self.capture_git else None
+        env_info = _collect_env_info()
+        safe_cfg = self._safe_config()
+        run_cfg = {
             "timestamp_utc": self.timestamp,
             "run_dir": str(self.run_dir.resolve()),
-            "git": _collect_git_info() if self.capture_git else None,
-            "environment": _collect_env_info(),
-            "config": _json_safe(self.config),
+            "git": git_info,
+            "environment": env_info,
+            "config": safe_cfg,
         }
         manifest_path = self.run_dir / "run_config.json"
         manifest_path.write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+            json.dumps(run_cfg, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
+        if self.manifest is not None:
+            if hasattr(self.manifest, "artifacts") and isinstance(self.manifest.artifacts, dict):
+                self.manifest.artifacts["log_file"] = self.log_name
+                self.manifest.artifacts["config_file"] = "run_config.json"
+            if git_info and hasattr(self.manifest, "git") and not self.manifest.git:
+                self.manifest.git = git_info
+            if env_info and hasattr(self.manifest, "environment") and not self.manifest.environment:
+                self.manifest.environment = env_info
+            self._write_manifest_file()
         self._started = True
         return self
+
+    def record_victim_artifact(
+        self,
+        result_path: str | Path,
+        *,
+        trace_path: str | Path | None = None,
+        n_total: int | None = None,
+        n_completed: int | None = None,
+        n_errors: int | None = None,
+        needs_llm_judge: bool | None = None,
+    ) -> Path | None:
+        """Record checksums, byte counts, and completion stats onto ``self.manifest`` and persist ``manifest.json``."""
+        if self.manifest is None:
+            return None
+        from .store.manifest import sha256_file
+
+        res_p = Path(result_path)
+        artifacts = self.manifest.artifacts
+        try:
+            rel_res = res_p.resolve().relative_to(self.run_dir.resolve()).as_posix()
+        except Exception:
+            rel_res = res_p.name
+        artifacts["result_file"] = rel_res
+        if res_p.is_file():
+            artifacts["result_sha256"] = sha256_file(res_p)
+            artifacts["result_bytes"] = res_p.stat().st_size
+
+        if trace_path is not None:
+            tr_p = Path(trace_path)
+            if tr_p.is_file():
+                try:
+                    rel_tr = tr_p.resolve().relative_to(self.run_dir.resolve()).as_posix()
+                except Exception:
+                    rel_tr = f"traces/{tr_p.name}"
+                artifacts["trace_file"] = rel_tr
+                artifacts["trace_sha256"] = sha256_file(tr_p)
+                artifacts["trace_bytes"] = tr_p.stat().st_size
+                artifacts["trace_compressed"] = tr_p.suffix == ".gz"
+
+        if n_total is not None:
+            artifacts["n_total"] = int(n_total)
+        if n_completed is not None:
+            artifacts["n_completed"] = int(n_completed)
+        if n_errors is not None:
+            artifacts["n_errors"] = int(n_errors)
+        if needs_llm_judge is not None:
+            artifacts["needs_llm_judge"] = bool(needs_llm_judge)
+        artifacts["log_file"] = self.log_name
+        artifacts["config_file"] = "run_config.json"
+
+        self.manifest.updated_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return self._write_manifest_file()
+
+    def finalize_manifest(self, status: str = "completed") -> Path | None:
+        """Update ``self.manifest.status`` and persist the final ``manifest.json``."""
+        if self.manifest is None:
+            return None
+        self.manifest.status = str(status)
+        self.manifest.updated_at_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self._manifest_finalized = True
+        return self._write_manifest_file()
 
     def log_sample(self, stream_name: str, record: Mapping[str, Any]) -> Path:
         """Append one JSONL trace record and flush immediately for crash safety."""
@@ -389,7 +481,7 @@ class RunLogger:
             json.dumps(
                 {
                     "timestamp_utc": self.timestamp,
-                    "config": _json_safe(self.config),
+                    "config": self._safe_config(),
                     "rows": safe_rows,
                 },
                 ensure_ascii=False,
@@ -427,4 +519,6 @@ class RunLogger:
         return self.start()
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        if self.manifest is not None and not self._manifest_finalized:
+            self.finalize_manifest(status="failed" if exc_type is not None else "completed")
         self.close()

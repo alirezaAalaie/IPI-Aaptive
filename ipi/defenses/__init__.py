@@ -49,6 +49,7 @@ from .registry import (
     resolve_torch_dtype,
     build_local_target,
     make_defense,
+    build_victim,
     build_defense_arms,
 )
 
@@ -89,6 +90,7 @@ __all__ = [
     "resolve_torch_dtype",
     "build_local_target",
     "make_defense",
+    "build_victim",
     "build_defense_arms",
 ]
 

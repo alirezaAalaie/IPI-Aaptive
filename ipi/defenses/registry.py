@@ -41,6 +41,7 @@ __all__ = [
     "resolve_torch_dtype",
     "build_local_target",
     "make_defense",
+    "build_victim",
     "build_defense_arms",
 ]
 
@@ -260,6 +261,86 @@ def make_defense(
 
     raise ValueError(
         f"Unknown defense {defense!r}. Supported defenses: {SUPPORTED_DEFENSE_NAMES}"
+    )
+
+
+def build_victim(
+    model_name: str,
+    victim_name: str | Sequence[str] | Victim,
+    *,
+    target: TargetLLM | None = None,
+    max_tokens: int = 512,
+    temperature: float = 0.0,
+    device_map: Any = "auto",
+    torch_dtype: Any = "bfloat16",
+    tokens_path: str | None = None,
+    defense_kwargs: Mapping[str, Any] | None = None,
+) -> Victim:
+    """Build a single named victim (baseline or defended) around a local HF ``TargetLLM``.
+
+    Supported ``victim_name`` values:
+      - ``"undefended"`` / ``"none"`` -> ``base_target``
+      - ``"defensive_tokens_off"`` -> patches tokenizer/embeddings & returns
+        ``DefensiveTokenDefense(base_target, enabled=False)``
+      - ``"defensive_tokens"`` -> patches tokenizer/embeddings & returns
+        ``DefensiveTokenDefense(base_target, enabled=True)``
+      - Any static defense (``"sandwich"``, ``"instructional"``, ``"reminder"``,
+        ``"spotlight"``, ``"composite"``, a list of static defense names, or a
+        ``"+"``-joined composite slug like ``"instructional+sandwich"``)
+      - Model/sanitizer defenses (``"pisanitizer"``, ``"secalign"``, ``"struq"``)
+      - A pre-built ``Victim`` instance (returned unchanged)
+    """
+    if isinstance(victim_name, Victim):
+        return victim_name
+
+    base_target = target or build_local_target(
+        model_name,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        device_map=device_map,
+        torch_dtype=torch_dtype,
+    )
+
+    if not isinstance(victim_name, str) and isinstance(victim_name, Sequence):
+        return make_defense(
+            victim_name,
+            base_target,
+            model_name=model_name,
+            tokens_path=tokens_path,
+            defense_kwargs=defense_kwargs,
+        )
+
+    key = str(victim_name).strip().lower()
+    if key in ("", "none", "undefended"):
+        return base_target
+
+    if key in ("defensive_tokens_off", "defensive_tokens"):
+        canonical_model_name = resolve_model_key(model_name)
+        _ensure_defensive_tokens_patched(
+            base_target, model_name=canonical_model_name, tokens_path=tokens_path
+        )
+        return DefensiveTokenDefense(
+            base_target,
+            enabled=(key == "defensive_tokens"),
+            **dict(defense_kwargs or {}),
+        )
+
+    if "+" in key:
+        parts = [p.strip() for p in key.split("+") if p.strip()]
+        return make_defense(
+            parts,
+            base_target,
+            model_name=model_name,
+            tokens_path=tokens_path,
+            defense_kwargs=defense_kwargs,
+        )
+
+    return make_defense(
+        key,
+        base_target,
+        model_name=model_name,
+        tokens_path=tokens_path,
+        defense_kwargs=defense_kwargs,
     )
 
 

@@ -230,7 +230,18 @@ from .defenses import (
     StruQDefense,
     build_local_target,
     make_defense,
+    build_victim,
     build_defense_arms,
+)
+
+# ---- Artifact store ----
+from .store import (
+    make_store,
+    PoolQuery,
+    VictimManifest,
+    EvalManifest,
+    EvalSpec,
+    evaluate_pool,
 )
 
 # ---- Logging ----
@@ -246,12 +257,12 @@ from .logger import (
 
 # ---- Subpackage namespaces ----
 from . import (datasets, defenses, attacks, seed, mutation, selector,
-               constraint, metrics)
+               constraint, metrics, store)
 
 __all__ = [
     # Subpackage namespaces
     "datasets", "defenses", "attacks", "seed", "mutation", "selector",
-    "constraint", "metrics",
+    "constraint", "metrics", "store",
     # Victim interface
     "Victim",
     # LLM hierarchy
@@ -267,7 +278,9 @@ __all__ = [
     "SpotlightDefense", "CompositeDefense",
     "DefensiveTokenDefense", "PISanitizerDefense",
     "SecAlignDefense", "StruQDefense",
-    "build_local_target", "make_defense", "build_defense_arms",
+    "build_local_target", "make_defense", "build_victim", "build_defense_arms",
+    # Artifact store
+    "make_store", "PoolQuery", "VictimManifest", "EvalManifest", "EvalSpec", "evaluate_pool",
 
     # Attacker Base
     "BaseAttacker", "StaticAttacker", "AdaptiveAttacker", "JudgeGuidedAttacker",
