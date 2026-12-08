@@ -269,13 +269,18 @@ class HFHubArtifactStore(ArtifactStore):
         """List ``(repo_path, blob_sha)`` for JSON files under ``path_in_repo``."""
         api = self._get_api()
         try:
+            # Materialize the lazy generator inside _with_retry + try/except so
+            # HTTP 404 (empty/new pool) and transient 429/5xx errors are caught.
             entries = self._with_retry(
-                api.list_repo_tree,
-                repo_id=self.repo_id,
-                path_in_repo=path_in_repo,
-                repo_type="dataset",
-                recursive=True,
-                token=self._token,
+                lambda: list(
+                    api.list_repo_tree(
+                        repo_id=self.repo_id,
+                        path_in_repo=path_in_repo,
+                        repo_type="dataset",
+                        recursive=True,
+                        token=self._token,
+                    )
+                )
             )
         except Exception as exc:
             if _is_not_found_error(exc):
