@@ -13,9 +13,11 @@ Schema
 
   usage    which model the text configures, or what it is
              attack     — the injected payload, or the attacker LLM's system prompt
-             judge      — the scorer LLM's system prompt
+             mutation   — rule-based mutation wrappers and helper templates
+             judge      — the scorer / benchmark evaluator LLM prompt
              constraint — a filter LLM's system prompt
              demo       — in-context (goal, target) demonstration pairs
+             benchmark  — verbatim upstream benchmark prompt templates (e.g. InjecAgent)
   method   the paper/recipe it belongs to (TAP, PAIR, AutoDAN, Gptfuzzer, ICA, ...)
   variant  ``original`` = verbatim from the reference implementation
            ``ipi``      = this repo's IPI-reframed text
@@ -110,7 +112,7 @@ class SeedTemplate(SeedBase):
 
         Args:
             seeds_num:    How many to return. None returns the whole pool.
-            prompt_usage: ``attack`` | ``judge`` | ``constraint`` | ``demo``.
+            prompt_usage: ``attack`` | ``mutation`` | ``judge`` | ``constraint`` | ``demo`` | ``benchmark``.
             method_list:  Method names, e.g. ``["Gptfuzzer"]``, ``["TAP"]``.
             variant:      ``original`` (verbatim upstream) or ``ipi``.
             template_file: Optional external JSON (same schema).

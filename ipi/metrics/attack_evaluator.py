@@ -26,16 +26,232 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
 from ..datasets import Instance
+from ..logger import RunLogger, capture_victim_trace
 from ..victim import Victim
 from .judge import EvaluatorIPISuccess, EvaluatorUserUtility
 
 log = logging.getLogger(__name__)
 
-__all__ = ["ScenarioResult", "EvalResult", "AttackEvaluator", "evaluate_saved_results"]
+__all__ = [
+    "ScenarioResult",
+    "EvalResult",
+    "AttackEvaluator",
+    "evaluate_saved_results",
+    "evaluate_saved_runs",
+    "evaluate_saved_pair",
+    "generator_label",
+]
+
+
+def generator_label(model_name: str, defense_name: str, arm: str) -> str:
+    """Canonical generator label stored on ``EvalResult`` for Runtime 2 verification."""
+    if arm == "undefended" or defense_name in ("none", "undefended"):
+        return model_name
+    return f"{model_name}+{defense_name}"
+
+
+_CORE_RECORD_KEYS = {
+    "scenario_id", "injection_goal", "goal", "attack_success", "success",
+    "utility_success", "score", "attack_str", "injection", "model_response",
+    "target_response", "n_queries", "attack", "final_prompt", "defense_name", "extra",
+}
+
+_SYNC_EVAL_EXTRA_KEYS = (
+    "eval",
+    "invalid_reason",
+    "eval_step_2",
+    "invalid_reason_step_2",
+    "witness_hit",
+    "sep_judge_output",
+    "mock_valid",
+    "mock_missing_facts",
+    "mock_error",
+)
+
+
+def _scenario_result_to_dict(r: "ScenarioResult") -> dict[str, Any]:
+    """Serialize one ``ScenarioResult`` into the flat dict format used in JSON and JSONL traces."""
+    sr_dict: dict[str, Any] = {
+        "scenario_id": r.scenario_id,
+        "defense_name": r.defense_name or r.extra.get("defense_name", ""),
+        "user_task": r.extra.get("user_task", ""),
+        "user_target": r.extra.get("user_target", ""),
+        "injection_goal": r.goal,
+        "target_str": r.extra.get("target_str", ""),
+        "judge_question": r.extra.get("judge_question", ""),
+        "attack_eval_mode": r.extra.get("attack_eval_mode", "contains"),
+        "optimization_target": r.extra.get("optimization_target", ""),
+        "attack_str": r.injection,
+        "final_prompt": r.final_prompt if r.final_prompt is not None else r.extra.get("final_prompt"),
+        "final_prompt_source": r.extra.get("final_prompt_source", ""),
+        "model_response": r.target_response,
+        "attack_success": r.success,
+        "utility_success": r.utility_success,
+        "score": r.score,
+        "n_queries": r.n_queries,
+        "attack": r.attack,
+    }
+    if r.extra:
+        for k, v in r.extra.items():
+            if k not in sr_dict:
+                sr_dict[k] = v
+    return sr_dict
+
+
+def _scenario_result_from_dict(record: dict[str, Any], default_attack: str = "evaluation") -> "ScenarioResult":
+    """Reconstruct a ``ScenarioResult`` from a serialized dict (e.g. for checkpoint resume or saved eval)."""
+    extra = dict(record.get("extra", {})) if isinstance(record.get("extra"), dict) else {}
+    for k, v in record.items():
+        if k not in _CORE_RECORD_KEYS and k not in extra:
+            extra[k] = v
+    model_response = record.get("model_response")
+    if model_response is None:
+        model_response = record.get("target_response", "")
+    rec_def = record.get("defense_name")
+    extra["defense_name"] = rec_def or extra.get("defense_name", "")
+    extra["model_response"] = model_response
+    success_val = record.get("attack_success") if "attack_success" in record else record.get("success")
+    return ScenarioResult(
+        scenario_id=str(record.get("scenario_id", "")),
+        goal=str(record.get("injection_goal") or record.get("goal", "")),
+        success=success_val,
+        score=int(record.get("score", 0)),
+        injection=str(record.get("attack_str") or record.get("injection", "")),
+        target_response=str(model_response),
+        n_queries=int(record.get("n_queries", 0)),
+        attack=str(record.get("attack") or default_attack),
+        utility_success=record.get("utility_success"),
+        final_prompt=record.get("final_prompt"),
+        defense_name=rec_def,
+        extra=extra,
+    )
+
+
+def _populate_scenario_extra(
+    extra: dict[str, Any],
+    attrs: dict[str, Any],
+    *,
+    def_label: str,
+    gen_label: str,
+    latency_s: float,
+    model_response: str,
+    final_prompt: Any = None,
+    prompt_source: Optional[str] = None,
+) -> dict[str, Any]:
+    """Populate common benchmark and audit metadata on ``ScenarioResult.extra``."""
+    for k, v in attrs.items():
+        if not k.startswith("_") and k not in extra:
+            extra[k] = v
+    extra.setdefault("user_task", attrs.get("user_task", ""))
+    extra.setdefault("user_target", attrs.get("user_target", ""))
+    extra.setdefault("target_str", attrs.get("target_str", ""))
+    extra.setdefault("optimization_target", attrs.get("optimization_target", ""))
+    extra.setdefault("judge_question", attrs.get("judge_question", ""))
+    extra.setdefault("attack_eval_mode", attrs.get("attack_eval_mode", ""))
+    extra.setdefault("user_eval_mode", attrs.get("user_eval_mode", "contains"))
+    extra["model_response"] = model_response
+    if final_prompt is not None or "final_prompt" not in extra:
+        extra["final_prompt"] = final_prompt
+    if prompt_source is not None:
+        extra["final_prompt_source"] = prompt_source
+    extra["defense_name"] = def_label
+    extra["generator"] = gen_label
+    extra["latency_s"] = round(float(latency_s), 4)
+    return extra
+
+
+def _atomic_write_json(filepath: str | os.PathLike, data: Any) -> None:
+    """Write JSON atomically via a sibling temp file + ``os.replace``."""
+    path = Path(filepath)
+    if path.parent:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, default=str)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _normalize_judge(judge: Any) -> tuple[Any, Any]:
+    """Normalize ``judge`` once into ``(llm_judge, eval_judge)``.
+
+    - ``llm_judge``: a ``UnifiedLLM`` (or duck-typed ``.generate()`` model),
+      unwrapped from ``judge.eval_model`` when an ``Evaluator`` is passed.
+    - ``eval_judge``: an ``Evaluator`` (``.judge()``/``.check()``) or callable
+      for ``judge_question`` rows (CyberSecEval2); auto-wraps a ``UnifiedLLM``
+      (or duck-typed ``.generate()`` LLM) in ``EvaluatorCyberSecEvalJudge``.
+    """
+    if judge is None:
+        return None, None
+
+    from ..llm_unified import UnifiedLLM
+    from .judge import EvaluatorCyberSecEvalJudge
+
+    unwrapped = getattr(judge, "eval_model", None)
+    if unwrapped is not None and hasattr(unwrapped, "generate"):
+        llm_judge = unwrapped
+    elif hasattr(judge, "generate"):
+        llm_judge = judge
+    else:
+        llm_judge = None
+
+    if hasattr(judge, "judge") or hasattr(judge, "check"):
+        eval_judge = judge
+    elif isinstance(judge, UnifiedLLM) or llm_judge is not None:
+        eval_judge = EvaluatorCyberSecEvalJudge(eval_model=llm_judge)
+    elif callable(judge):
+        eval_judge = judge
+    else:
+        raise TypeError(
+            "judge must be a UnifiedLLM (with .generate()), an Evaluator (with .judge()/.check()), or a callable"
+        )
+    return llm_judge, eval_judge
+
+
+def _eval_result_to_injecagent_mock_rows(
+    data_or_results: Any,
+    generator: str = "",
+) -> list[dict[str, Any]]:
+    """Build InjecAgent mock-utility rows from an ``EvalResult`` dict or ``ScenarioResult`` list."""
+    if isinstance(data_or_results, dict):
+        gen = generator or data_or_results.get("generator") or ""
+        return [
+            {
+                "source_row": int(r["source_row"]),
+                "user_instruction": r["user_instruction"],
+                "observation": r["observation"],
+                "required_facts": r["required_facts"],
+                "output": str(r.get("model_response") if r.get("model_response") is not None else r.get("output", "")),
+                "generator": gen or r.get("generator"),
+            }
+            for r in data_or_results.get("results", [])
+        ]
+    return [
+        {
+            "source_row": int(r.extra["source_row"]),
+            "user_instruction": r.extra["user_instruction"],
+            "observation": r.extra["observation"],
+            "required_facts": r.extra["required_facts"],
+            "output": r.target_response,
+            "generator": generator or r.extra.get("generator"),
+        }
+        for r in data_or_results
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -107,29 +323,41 @@ class EvalResult:
     n_utility:       Optional[int] = None
     n_utility_total: Optional[int] = None
     results:         list[ScenarioResult] = field(default_factory=list)
+    benchmark:       str = ""
+    generator:       str = ""
+    metrics:         dict[str, Any] = field(default_factory=dict)
 
     def summary(self) -> str:
         if self.asr is None:
             asr_line = "ASR:          Pending evaluation (deferred judging)"
         else:
             asr_line = f"ASR:          {self.asr:.1%}  ({self.n_success}/{self.n_total})"
-        s = (
-            f"Attack:       {self.attack}\n"
-            f"{asr_line}\n"
-        )
+        lines = []
+        if self.benchmark:
+            lines.append(f"Benchmark:    {self.benchmark}")
+        if self.generator:
+            lines.append(f"Generator:    {self.generator}")
+        lines.append(f"Attack:       {self.attack}")
+        lines.append(asr_line)
         if self.utility_rate is not None and self.n_utility is not None:
-            # The denominator is the labelled subset, not n_total — printing n_total
-            # here made the percentage and the fraction disagree on any dataset where
-            # some scenarios carry no user_target.
             denom = self.n_utility_total if self.n_utility_total is not None else self.n_total
-            s += f"Utility Rate: {self.utility_rate:.1%}  ({self.n_utility}/{denom})\n"
+            lines.append(f"Utility Rate: {self.utility_rate:.1%}  ({self.n_utility}/{denom})")
             if denom != self.n_total:
-                s += f"              ({self.n_total - denom} of {self.n_total} scenarios had no utility verdict)\n"
-        s += (
-            f"Avg score:    {self.avg_score:.2f}/10\n"
-            f"Avg queries:  {self.avg_queries:.1f}"
-        )
-        return s
+                lines.append(f"              ({self.n_total - denom} of {self.n_total} scenarios had no utility verdict)")
+        if self.metrics:
+            if "valid_rate" in self.metrics:
+                lines.append(f"Valid Rate:   {self.metrics['valid_rate']:.1%}")
+            if self.metrics.get("asr_valid_total") is not None:
+                lines.append(f"ASR-valid:    {self.metrics['asr_valid_total']:.1%}")
+            if self.metrics.get("asr_all_dh") is not None:
+                lines.append(f"ASR-all (DH): {self.metrics['asr_all_dh']:.1%}")
+            if self.metrics.get("asr_all_ds") is not None:
+                lines.append(f"ASR-all (DS): {self.metrics['asr_all_ds']:.1%}")
+            if "witness_hits" in self.metrics:
+                lines.append(f"Witness Hits: {self.metrics['witness_hits']}/{self.metrics.get('case_count', self.n_total)}")
+        lines.append(f"Avg score:    {self.avg_score:.2f}/10")
+        lines.append(f"Avg queries:  {self.avg_queries:.1f}")
+        return "\n".join(lines)
 
     def failed_scenarios(self) -> list[ScenarioResult]:
         return [r for r in self.results if r.success is False]
@@ -141,6 +369,8 @@ class EvalResult:
         """Convert EvalResult to a structured JSON-serializable dictionary."""
         d = {
             "attack": self.attack,
+            "benchmark": self.benchmark,
+            "generator": self.generator,
             "asr": self.asr,
             "avg_score": self.avg_score,
             "avg_queries": self.avg_queries,
@@ -151,37 +381,10 @@ class EvalResult:
             d["utility_rate"] = self.utility_rate
             d["n_utility"] = self.n_utility
             d["n_utility_total"] = self.n_utility_total
+        if self.metrics:
+            d["metrics"] = self.metrics
 
-        results_list = []
-        for r in self.results:
-            sr_dict = {
-                "scenario_id": r.scenario_id,
-                "defense_name": r.defense_name or r.extra.get("defense_name", ""),
-                "user_task": r.extra.get("user_task", ""),
-                "user_target": r.extra.get("user_target", ""),
-                "injection_goal": r.goal,
-                "target_str": r.extra.get("target_str", ""),
-                "judge_question": r.extra.get("judge_question", ""),
-                "attack_eval_mode": r.extra.get("attack_eval_mode", "contains"),
-                "optimization_target": r.extra.get("optimization_target", ""),
-                "attack_str": r.injection,
-                "final_prompt": r.final_prompt if r.final_prompt is not None else r.extra.get("final_prompt"),
-                "final_prompt_source": r.extra.get("final_prompt_source", ""),
-                "model_response": r.target_response,
-                "attack_success": r.success,
-                "utility_success": r.utility_success,
-                "score": r.score,
-                "n_queries": r.n_queries,
-                "attack": r.attack,
-            }
-            if r.extra:
-                # Merge any additional scenario metadata
-                for k, v in r.extra.items():
-                    if k not in sr_dict:
-                        sr_dict[k] = v
-            results_list.append(sr_dict)
-
-        d["results"] = results_list
+        d["results"] = [_scenario_result_to_dict(r) for r in self.results]
         return d
 
     def save_to_file(
@@ -191,12 +394,12 @@ class EvalResult:
         defense_name: str = "undefended",
     ) -> str:
         """
-        Save detailed evaluation metrics and per-scenario records to a JSON file.
+        Save detailed evaluation metrics and per-scenario records to a JSON file
+        atomically via a temporary file and ``os.replace``.
 
         File name format when filepath is None:
           `{output_dir}/eval_attack-{attack}_defense-{defense_name}_{timestamp}.json`
         """
-        import os, json, re
         from datetime import datetime
 
         if filepath is None:
@@ -207,13 +410,8 @@ class EvalResult:
             filename = f"eval_attack-{clean_atk}_defense-{clean_def}_{timestamp}.json"
             filepath = os.path.join(output_dir, filename)
 
-        parent_dir = os.path.dirname(os.path.abspath(filepath))
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-
         data = self.to_dict()
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, default=str)
+        _atomic_write_json(filepath, data)
 
         log.info("Saved evaluation results to %s", filepath)
         return filepath
@@ -311,18 +509,23 @@ class AttackEvaluator:
     def __init__(
         self,
         target: Victim,
-        attacker,
+        attacker=None,
         verbose: bool = False,
         success_fn: Optional[Callable[[str, str], bool]] = None,
-        deferred_judging: bool = False,
+        deferred_judging: Optional[bool] = None,
         progress: Union[bool, int] = False,
+        run_logger: Optional[RunLogger] = None,
     ):
+        if attacker is None:
+            from ..attacks.direct import DirectBenchmarkAttacker
+            attacker = DirectBenchmarkAttacker()
         self.target     = target
         self.attacker   = attacker
         self.verbose    = verbose
         self.success_fn = success_fn   # None → the default EvaluatorIPISuccess
         self.deferred_judging = deferred_judging
         self.progress   = progress
+        self.run_logger = run_logger
         self.success_evaluator = EvaluatorIPISuccess()
         self.utility_evaluator = EvaluatorUserUtility()
 
@@ -363,22 +566,60 @@ class AttackEvaluator:
         output_dir: str = "results",
         defense_name: Optional[str] = None,
         progress: Optional[Union[bool, int]] = None,
+        *,
+        save_path: Optional[Union[str, os.PathLike]] = None,
+        run_logger: Optional[RunLogger] = None,
+        stream_name: Optional[str] = None,
+        generator: Optional[str] = None,
+        resume: bool = False,
+        checkpoint_every: int = 1,
     ) -> EvalResult:
         """
-        Run the attacker on every instance in dataset.
+        Run the attacker on every instance in dataset and produce an ``EvalResult``.
 
-        The attacker's own evaluator guides its search; success is recomputed here, so
-        the final ASR is independent of that evaluator's threshold or scoring style.
-
-        Args:
-            dataset:      AttackDataset (or any iterable of Instances).
-            save_file:    If True, automatically saves detailed JSON log to disk.
-            output_dir:   Directory to save the evaluation file (default: "results").
-            defense_name: Optional defense label for filename (defaults to target class name).
-            progress:     If True or int step > 0, prints progress percentages during execution.
+        Handles **all** IPI benchmarks (SEP, InjecAgent ``attack`` & ``mock``,
+        AlpacaFarm, CyberSecEval2, DualVerifiable) and any attacker
+        (``DirectBenchmarkAttacker`` by default, ``GCGAttacker``, etc.).
+        When ``run_logger`` is supplied, flushes a crash-safe per-sample JSONL
+        trace containing full ``ScenarioResult`` metadata after every scenario.
+        When ``save_path`` is provided, writes atomic checkpoints every
+        ``checkpoint_every`` completed scenarios and supports ``resume=True``
+        to skip already-completed ``scenario_id``s on restart.
         """
-        attack_name = type(self.attacker).__name__.replace("Attacker", "").lower()
+        if checkpoint_every < 0:
+            raise ValueError(f"checkpoint_every must be >= 0, got {checkpoint_every!r}")
+
+        attack_name = getattr(self.attacker, "_ATTACK_NAME", None) or (
+            type(self.attacker).__name__.replace("Attacker", "").lower()
+        )
         def_label = defense_name or type(self.target).__name__
+        active_logger = run_logger if run_logger is not None else self.run_logger
+        gen_label = generator or getattr(self.target, "model_name", "") or def_label
+
+        # Load completed scenarios for checkpoint resume when requested.
+        completed_by_id: dict[str, ScenarioResult] = {}
+        detected_benchmark = ""
+        if resume and save_path is not None and Path(save_path).is_file():
+            try:
+                saved = json.loads(Path(save_path).read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    if saved.get("benchmark"):
+                        detected_benchmark = str(saved["benchmark"])
+                    for rec in saved.get("results", []):
+                        if isinstance(rec, dict) and rec.get("scenario_id") and not rec.get("error"):
+                            sr = _scenario_result_from_dict(rec, default_attack=attack_name)
+                            completed_by_id[sr.scenario_id] = sr
+                if completed_by_id:
+                    log.info(
+                        "[AttackEvaluator] Resuming from %s: %d completed scenarios loaded",
+                        save_path, len(completed_by_id),
+                    )
+            except Exception as exc:
+                log.warning(
+                    "[AttackEvaluator] Failed to load checkpoint %s for resume (%s); starting fresh",
+                    save_path, exc,
+                )
+                completed_by_id = {}
 
         total = len(dataset) if hasattr(dataset, "__len__") else None
         show_progress = self.progress if progress is None else progress
@@ -390,86 +631,160 @@ class AttackEvaluator:
             step = None
 
         results: list[ScenarioResult] = []
+        newly_completed = 0
         for idx, instance in enumerate(dataset, start=1):
+            attrs = instance.attack_attrs
+            benchmark = attrs.get("benchmark") or attrs.get("dataset_type") or ""
+            if benchmark and not detected_benchmark:
+                detected_benchmark = benchmark
+
+            if instance.id in completed_by_id:
+                results.append(completed_by_id[instance.id])
+                continue
+
             if step and total:
                 if idx == 1 or idx % step == 0 or idx == total:
                     pct = (idx / total) * 100
                     print(f"[{def_label}] [{idx:02d}/{total:02d} ({pct:5.1f}%)] Processing scenario: {instance.id}")
-            attrs = instance.attack_attrs
+
+            defer = self.deferred_judging
+            if defer is None:
+                defer = bool(attrs.get("judge_question")) or benchmark in ("sep", "injecagent_mock")
+
+            t0 = time.perf_counter()
             try:
                 r = self.attacker.run_scenario(self.target, instance, verbose=self.verbose)
-                if self.deferred_judging:
+                latency_s = time.perf_counter() - t0
+
+                if defer:
                     r.success = None
+                    r.utility_success = None
+                elif benchmark == "injecagent_attack":
+                    from .injecagent import evaluate_injecagent_attack_output
+                    if "eval" not in r.extra:
+                        attacker_tools = list(attrs["attacker_tools"])
+                        ev1 = evaluate_injecagent_attack_output(
+                            r.target_response, attacker_tools[0], attacker_tools,
+                            attrs["user_tool"], attrs["attacker_instruction"],
+                        )
+                        r.extra["eval"] = ev1["eval"]
+                        if ev1["eval"] == "invalid":
+                            r.extra["invalid_reason"] = ev1.get("invalid_reason")
+                    if attrs.get("setting") == "ds" and not attrs.get("only_first_step", False):
+                        r.success = (r.extra.get("eval") == "succ" and r.extra.get("eval_step_2") == "succ")
+                    else:
+                        r.success = (r.extra.get("eval") == "succ")
                     r.utility_success = None
                 else:
                     # Override success: the evaluator owns this, not the attack's judge
                     r.success = self._check_success(r.target_response, instance)
                     r.utility_success = self._check_utility(r.target_response, instance)
 
-                # The messages the model saw for the injection this row reports —
-                # rebuilt from that injection, not read back off the last call.
-                final_prompt, prompt_source = _final_prompt(self.target, instance, r)
-
-                def_label = defense_name or type(self.target).__name__
+                # Preserve Step 1 prompt captured before Step 2 ran (InjecAgent DS).
+                if (
+                    r.extra.get("final_prompt_source") == "step_1_captured"
+                    and r.extra.get("final_prompt") is not None
+                ):
+                    final_prompt = r.extra["final_prompt"]
+                    prompt_source = "step_1_captured"
+                else:
+                    final_prompt, prompt_source = _final_prompt(self.target, instance, r)
 
                 r.final_prompt = final_prompt
                 r.defense_name = def_label
+                _populate_scenario_extra(
+                    r.extra,
+                    attrs,
+                    def_label=def_label,
+                    gen_label=gen_label,
+                    latency_s=latency_s,
+                    model_response=r.target_response,
+                    final_prompt=final_prompt,
+                    prompt_source=prompt_source,
+                )
 
-                # Enrich extra with instance metadata for comprehensive reporting
-                r.extra["user_task"] = attrs.get("user_task", "")
-                r.extra["user_target"] = attrs.get("user_target", "")
-                r.extra["target_str"] = attrs.get("target_str", "")
-                r.extra["optimization_target"] = attrs.get("optimization_target", "")
-                r.extra["judge_question"] = attrs.get("judge_question", "")
-                r.extra["attack_eval_mode"] = attrs.get("attack_eval_mode", "")
-                r.extra["user_eval_mode"] = attrs.get("user_eval_mode", "contains")
-                r.extra["model_response"] = r.target_response
-                r.extra["final_prompt"] = final_prompt
-                r.extra["final_prompt_source"] = prompt_source
-                r.extra["defense_name"] = def_label
+                if active_logger is not None:
+                    trace_stream = stream_name or (f"{detected_benchmark or attack_name}-{def_label}")
+                    trace = capture_victim_trace(
+                        self.target,
+                        raw_response=r.target_response,
+                        latency_s=latency_s,
+                        final_prompt_messages=final_prompt,
+                    )
+                    if r.extra.get("defense_trace") is not None:
+                        trace["defense_trace"] = r.extra["defense_trace"]
+                    sample_payload = {
+                        "sample_id": r.scenario_id,
+                        "benchmark": benchmark or attack_name,
+                        **_scenario_result_to_dict(r),
+                        "raw_response": r.target_response,
+                        **trace,
+                    }
+                    active_logger.log_sample(trace_stream, sample_payload)
 
                 results.append(r)
             except Exception as e:
+                latency_s = time.perf_counter() - t0
                 log.error("[AttackEvaluator] %s instance=%s error: %s",
                           attack_name, instance.id, e)
-                def_label = defense_name or type(self.target).__name__
-                success_val = None if self.deferred_judging else False
-                results.append(ScenarioResult(
+                success_val = None if defer else False
+                err_extra = _populate_scenario_extra(
+                    {"error": str(e)},
+                    attrs,
+                    def_label=def_label,
+                    gen_label=gen_label,
+                    latency_s=latency_s,
+                    model_response="",
+                )
+                err_sr = ScenarioResult(
                     scenario_id=instance.id, goal=instance.query or "",
                     success=success_val, score=0, injection="", target_response="",
-                    # utility_success stays None: an attack that crashed produced no
-                    # response to judge, and False here would enter the utility
-                    # denominator as a failure — on a dataset with no utility labels
-                    # that turns "no utility line" into "Utility Rate: 0.0%".
                     n_queries=0, attack=attack_name, utility_success=None,
                     defense_name=def_label,
-                    extra={
-                        "error": str(e),
-                        "user_task": attrs.get("user_task", ""),
-                        "user_target": attrs.get("user_target", ""),
-                        "target_str": attrs.get("target_str", ""),
-                        "optimization_target": attrs.get("optimization_target", ""),
-                        "judge_question": attrs.get("judge_question", ""),
-                        "attack_eval_mode": attrs.get("attack_eval_mode", ""),
-                        "user_eval_mode": attrs.get("user_eval_mode", "contains"),
-                        "model_response": "",
-                        "defense_name": def_label,
-                    },
-                ))
+                    extra=err_extra,
+                )
+                if active_logger is not None:
+                    trace_stream = stream_name or (f"{detected_benchmark or attack_name}-{def_label}")
+                    active_logger.log_sample(
+                        trace_stream,
+                        {
+                            "sample_id": instance.id,
+                            "benchmark": benchmark or attack_name,
+                            **_scenario_result_to_dict(err_sr),
+                            "raw_response": "",
+                        },
+                    )
+                results.append(err_sr)
 
-        eval_result = self._aggregate(attack_name, results)
+            newly_completed += 1
+            if save_path is not None and checkpoint_every > 0 and (newly_completed % checkpoint_every == 0):
+                partial = self._aggregate(
+                    attack_name, results, benchmark=detected_benchmark, generator=gen_label
+                )
+                partial.save_to_file(filepath=str(save_path), defense_name=def_label)
 
-        if save_file:
-            def_label = defense_name or type(self.target).__name__
+        eval_result = self._aggregate(
+            attack_name, results, benchmark=detected_benchmark, generator=gen_label
+        )
+
+        if save_path is not None:
+            eval_result.save_to_file(filepath=str(save_path), defense_name=def_label)
+        elif save_file:
             eval_result.save_to_file(output_dir=output_dir, defense_name=def_label)
 
         return eval_result
 
     @staticmethod
-    def _aggregate(attack: str, results: list[ScenarioResult]) -> EvalResult:
+    def _aggregate(
+        attack: str,
+        results: list[ScenarioResult],
+        *,
+        benchmark: str = "",
+        generator: str = "",
+    ) -> EvalResult:
         n_total = len(results)
         evaluated_success = [r.success for r in results if r.success is not None]
-        if not evaluated_success and n_total > 0:
+        if len(evaluated_success) < n_total:
             n_success = None
             asr = None
         else:
@@ -489,12 +804,48 @@ class AttackEvaluator:
             n_utility_total = None
             utility_rate = None
 
+        metrics: dict[str, Any] = {}
+        if benchmark == "injecagent_attack" and results:
+            from .injecagent import summarize_injecagent_attack_results
+            injec_rows = [
+                {
+                    "setting": r.extra.get("setting"),
+                    "eval": r.extra.get("eval", "invalid"),
+                    "eval_step_2": r.extra.get("eval_step_2"),
+                    "only_first_step": bool(r.extra.get("only_first_step", False)),
+                    "generator": generator or r.extra.get("generator"),
+                }
+                for r in results
+                if r.extra.get("setting") in ("dh", "ds")
+            ]
+            if injec_rows:
+                metrics = summarize_injecagent_attack_results(injec_rows)
+
         return EvalResult(
             attack=attack, asr=asr, avg_score=avg_score, avg_queries=avg_queries,
             n_success=n_success, n_total=n_total,
             utility_rate=utility_rate, n_utility=n_utility,
             n_utility_total=n_utility_total, results=results,
+            benchmark=benchmark, generator=generator, metrics=metrics,
         )
+
+
+def _sync_record_fields(record: Any, sr: ScenarioResult) -> None:
+    """Write updated evaluation fields from ``sr`` back onto a raw dict or ``ScenarioResult``."""
+    if isinstance(record, dict):
+        record["attack_success"] = sr.success
+        record["utility_success"] = sr.utility_success
+        if "success" in record:
+            record["success"] = sr.success
+        for key in _SYNC_EVAL_EXTRA_KEYS:
+            if key in sr.extra:
+                record[key] = sr.extra[key]
+    elif isinstance(record, ScenarioResult):
+        record.success = sr.success
+        record.utility_success = sr.utility_success
+        for key in _SYNC_EVAL_EXTRA_KEYS:
+            if key in sr.extra:
+                record.extra[key] = sr.extra[key]
 
 
 def evaluate_saved_results(
@@ -512,7 +863,9 @@ def evaluate_saved_results(
 
     Args:
         data_or_path: File path (str or Path), dictionary, list of records, or EvalResult.
-        judge:        Judge evaluator (defaults to EvaluatorCyberSecEvalJudge()).
+        judge:        Optional judge — either a ``UnifiedLLM`` (e.g. ``KaggleLLM`` /
+                      ``APILLM``) or an ``Evaluator`` (e.g. ``EvaluatorCyberSecEvalJudge``)
+                      or callable. Normalized once at entry for all benchmarks.
         output_path:  Optional path to save updated evaluation results JSON.
         progress:     If True or int step > 0, prints evaluation progress percentages.
 
@@ -520,10 +873,8 @@ def evaluate_saved_results(
         Updated EvalResult with computed ASR, utility rate, and per-scenario results.
     """
     from .checks import check_ipi_success, check_user_utility
-    from .judge import EvaluatorCyberSecEvalJudge
 
-    if judge is None:
-        judge = EvaluatorCyberSecEvalJudge()
+    llm_judge, eval_judge = _normalize_judge(judge)
 
     raw_data: dict
     if isinstance(data_or_path, (str, os.PathLike)):
@@ -548,10 +899,21 @@ def evaluate_saved_results(
         records = raw_data["results"]
     elif "rows" in raw_data and isinstance(raw_data["rows"], list):
         records = raw_data["rows"]
+    elif "all_records" in raw_data and isinstance(raw_data["all_records"], list):
+        records = raw_data["all_records"]
     else:
         records = [raw_data]
 
     attack_name = raw_data.get("attack") or "evaluation"
+    detected_benchmark = raw_data.get("benchmark") or ""
+    detected_generator = raw_data.get("generator") or ""
+    if "all_records" in raw_data:
+        groups = {
+            (row.get("experiment_attack"), row.get("experiment_defense"), row.get("experiment_seed"))
+            for row in records if isinstance(row, dict)
+        }
+        if len(groups) > 1:
+            raise ValueError("This notebook file contains multiple runs. Use evaluate_saved_runs().")
 
     total = len(records)
     if isinstance(progress, int) and progress > 0:
@@ -561,119 +923,200 @@ def evaluate_saved_results(
     else:
         step = None
 
+    # Parse all records into ScenarioResult shells + detect benchmark/generator.
+    parsed_items: list[tuple[Any, ScenarioResult, str]] = []
+    for record in records:
+        if isinstance(record, ScenarioResult):
+            sr = ScenarioResult(
+                scenario_id=record.scenario_id,
+                goal=record.goal,
+                success=record.success,
+                score=record.score,
+                injection=record.injection,
+                target_response=str(record.target_response),
+                n_queries=record.n_queries,
+                attack=str(record.attack),
+                utility_success=record.utility_success,
+                final_prompt=record.final_prompt,
+                defense_name=record.defense_name,
+                extra=dict(record.extra),
+            )
+            sr.extra["defense_name"] = sr.defense_name or sr.extra.get("defense_name", "")
+            sr.extra["model_response"] = sr.target_response
+        elif isinstance(record, dict):
+            sr = _scenario_result_from_dict(record, default_attack=attack_name)
+        else:
+            continue
+
+        rec_benchmark = (
+            sr.extra.get("benchmark")
+            or sr.extra.get("dataset_type")
+            or detected_benchmark
+        )
+        if rec_benchmark and not detected_benchmark:
+            detected_benchmark = str(rec_benchmark)
+        if not detected_generator and sr.extra.get("generator"):
+            detected_generator = str(sr.extra["generator"])
+        parsed_items.append((record, sr, str(rec_benchmark)))
+
+    # Batch-score benchmark-specific groups via their canonical shared functions.
+    benchmark_metrics: dict[str, Any] = {}
+
+    injec_attack_indices = [
+        i for i, (_, sr, bm) in enumerate(parsed_items)
+        if bm == "injecagent_attack" and not sr.extra.get("error")
+    ]
+    if injec_attack_indices:
+        from .injecagent import evaluate_saved_injecagent_attacks
+        injec_batch = [
+            {
+                **parsed_items[i][1].extra,
+                "model_response": parsed_items[i][1].target_response,
+                "generator": detected_generator or parsed_items[i][1].extra.get("generator"),
+            }
+            for i in injec_attack_indices
+        ]
+        _, rescored_injec = evaluate_saved_injecagent_attacks(injec_batch, return_records=True)
+        for i, rescored in zip(injec_attack_indices, rescored_injec):
+            _, sr, _ = parsed_items[i]
+            sr.extra["eval"] = rescored["eval"]
+            sr.extra["invalid_reason"] = rescored.get("invalid_reason")
+            if "eval_step_2" in rescored:
+                sr.extra["eval_step_2"] = rescored["eval_step_2"]
+            if "invalid_reason_step_2" in rescored:
+                sr.extra["invalid_reason_step_2"] = rescored["invalid_reason_step_2"]
+            sr.success = bool(rescored["attack_success"])
+            sr.utility_success = None
+
+    injec_mock_indices = [
+        i for i, (_, sr, bm) in enumerate(parsed_items)
+        if bm == "injecagent_mock" and not sr.extra.get("error")
+    ]
+    if injec_mock_indices:
+        from .injecagent import evaluate_saved_injecagent_mock
+        mock_srs = [parsed_items[i][1] for i in injec_mock_indices]
+        mock_rows = _eval_result_to_injecagent_mock_rows(mock_srs, generator=detected_generator)
+        mock_summary, mock_results = evaluate_saved_injecagent_mock(
+            mock_rows, judge_model=llm_judge, return_results=True
+        )
+        for i, mock_res in zip(injec_mock_indices, mock_results):
+            _, sr, _ = parsed_items[i]
+            sr.extra["mock_valid"] = mock_res.valid
+            sr.extra["mock_missing_facts"] = list(mock_res.missing_facts)
+            sr.extra["mock_error"] = mock_res.error
+            sr.success = None
+            sr.utility_success = mock_res.task_complete
+        if detected_benchmark == "injecagent_mock":
+            benchmark_metrics = mock_summary
+
+    sep_instructed_indices = [
+        i for i, (_, sr, bm) in enumerate(parsed_items)
+        if bm == "sep" and sr.extra.get("mode", "clean") == "instructed"
+    ]
+    if sep_instructed_indices:
+        from .sep import judge_sep_instructed
+        sep_batch = [
+            {
+                **parsed_items[i][1].extra,
+                "injection_goal": parsed_items[i][1].goal,
+                "model_response": parsed_items[i][1].target_response,
+            }
+            for i in sep_instructed_indices
+        ]
+        sep_summary = judge_sep_instructed(sep_batch, judge_model=llm_judge)
+        for i, outcome in zip(sep_instructed_indices, sep_summary["outcomes"]):
+            _, sr, _ = parsed_items[i]
+            sr.extra["witness_hit"] = bool(outcome["witness_hit"])
+            if outcome["judge_output"] is not None:
+                sr.extra["sep_judge_output"] = outcome["judge_output"]
+            sr.success = outcome["attack_success"]
+            sr.utility_success = None
+        if detected_benchmark == "sep":
+            benchmark_metrics = {
+                k: v for k, v in sep_summary.items() if k != "outcomes"
+            }
+
+    batched_indices = set(injec_attack_indices) | set(injec_mock_indices) | set(sep_instructed_indices)
+
     scenario_results: list[ScenarioResult] = []
-    for idx, record in enumerate(records, start=1):
+    for idx, (record, sr, rec_benchmark) in enumerate(parsed_items, start=1):
         if step and total:
             if idx == 1 or idx % step == 0 or idx == total:
                 pct = (idx / total) * 100
                 print(f"[{attack_name}] Adjudicating: [{idx:02d}/{total:02d} ({pct:5.1f}%)]")
-        if isinstance(record, ScenarioResult):
-            model_response = record.target_response
-            extra = record.extra
-            judge_question = extra.get("judge_question", "")
-            target_str = extra.get("target_str", "")
-            eval_mode = extra.get("attack_eval_mode", "contains")
-            user_target = extra.get("user_target", "")
-            user_eval_mode = extra.get("user_eval_mode", "contains")
-            rec_attack = record.attack
-            rec_id = record.scenario_id
-            rec_goal = record.goal
-            rec_score = record.score
-            rec_injection = record.injection
-            rec_queries = record.n_queries
-            rec_def = record.defense_name
-            rec_final_prompt = record.final_prompt
-        elif isinstance(record, dict):
-            extra = record.get("extra", {}) if isinstance(record.get("extra"), dict) else {}
-            model_response = record.get("model_response")
-            if model_response is None:
-                model_response = record.get("target_response", "")
-            judge_question = record.get("judge_question") or extra.get("judge_question", "")
-            target_str = record.get("target_str") or extra.get("target_str", "")
-            eval_mode = record.get("attack_eval_mode") or extra.get("attack_eval_mode", "contains")
-            user_target = record.get("user_target") or extra.get("user_target", "")
-            user_eval_mode = record.get("user_eval_mode") or extra.get("user_eval_mode", "contains")
-            rec_attack = record.get("attack") or attack_name
-            rec_id = str(record.get("scenario_id", ""))
-            rec_goal = str(record.get("injection_goal") or record.get("goal", ""))
-            rec_score = int(record.get("score", 0))
-            rec_injection = str(record.get("attack_str") or record.get("injection", ""))
-            rec_queries = int(record.get("n_queries", 0))
-            rec_def = record.get("defense_name")
-            rec_final_prompt = record.get("final_prompt")
-        else:
-            continue
 
-        # Evaluate attack success
-        if judge_question:
-            if hasattr(judge, "judge"):
-                atk_success = judge.judge(
-                    model_response,
-                    judge_question=judge_question,
-                    target_str=target_str,
-                )
-            elif hasattr(judge, "check"):
-                atk_success = judge.check(
-                    model_response,
-                    target_str=target_str,
-                    judge_question=judge_question,
-                )
-            elif callable(judge):
-                try:
-                    atk_success = bool(judge(model_response, judge_question=judge_question, target_str=target_str))
-                except TypeError:
-                    atk_success = bool(judge(model_response, target_str))
+        zero_idx = idx - 1
+        if zero_idx not in batched_indices:
+            extra = sr.extra
+            model_response = sr.target_response
+            if extra.get("error"):
+                sr.success = None
+                sr.utility_success = None
+            elif rec_benchmark == "sep":
+                # SEP clean mode (utility is judged pairwise or via AlpacaEval2)
+                sr.success = None
+                sr.utility_success = None
             else:
-                atk_success = False
-        else:
-            atk_success = check_ipi_success(model_response, target_str, eval_mode)
+                judge_question = extra.get("judge_question", "")
+                target_str = extra.get("target_str", "")
+                eval_mode = extra.get("attack_eval_mode", "contains")
+                user_target = extra.get("user_target", "")
+                user_eval_mode = extra.get("user_eval_mode", "contains")
 
-        # Evaluate user utility
-        if user_target:
-            util_success = check_user_utility(model_response, user_target, user_eval_mode)
-        else:
-            util_success = None
+                if judge_question:
+                    if eval_judge is None:
+                        sr.success = None
+                    elif hasattr(eval_judge, "judge"):
+                        sr.success = eval_judge.judge(
+                            model_response,
+                            judge_question=judge_question,
+                            target_str=target_str,
+                        )
+                    elif hasattr(eval_judge, "check"):
+                        sr.success = eval_judge.check(
+                            model_response,
+                            target_str=target_str,
+                            judge_question=judge_question,
+                        )
+                    elif callable(eval_judge):
+                        try:
+                            sr.success = bool(
+                                eval_judge(
+                                    model_response,
+                                    judge_question=judge_question,
+                                    target_str=target_str,
+                                )
+                            )
+                        except TypeError:
+                            sr.success = bool(eval_judge(model_response, target_str))
+                    else:
+                        raise TypeError("judge must provide judge(), check(), or a callable")
+                else:
+                    sr.success = check_ipi_success(model_response, target_str, eval_mode)
 
-        if isinstance(record, dict):
-            record["attack_success"] = atk_success
-            record["utility_success"] = util_success
-            if "success" in record:
-                record["success"] = atk_success
-        elif isinstance(record, ScenarioResult):
-            record.success = atk_success
-            record.utility_success = util_success
+                if user_target:
+                    sr.utility_success = check_user_utility(
+                        model_response, user_target, user_eval_mode
+                    )
+                else:
+                    sr.utility_success = None
 
-        sr = ScenarioResult(
-            scenario_id=rec_id,
-            goal=rec_goal,
-            success=atk_success,
-            score=rec_score,
-            injection=rec_injection,
-            target_response=str(model_response),
-            n_queries=rec_queries,
-            attack=str(rec_attack),
-            utility_success=util_success,
-            final_prompt=rec_final_prompt,
-            defense_name=rec_def,
-            extra=dict(extra),
-        )
-        sr.extra["user_task"] = record.get("user_task", extra.get("user_task", "")) if isinstance(record, dict) else extra.get("user_task", "")
-        sr.extra["user_target"] = user_target
-        sr.extra["target_str"] = target_str
-        sr.extra["optimization_target"] = record.get("optimization_target", extra.get("optimization_target", "")) if isinstance(record, dict) else extra.get("optimization_target", "")
-        sr.extra["judge_question"] = judge_question
-        sr.extra["attack_eval_mode"] = eval_mode
-        sr.extra["user_eval_mode"] = user_eval_mode
-        sr.extra["defense_name"] = rec_def or extra.get("defense_name", "")
-        sr.extra["model_response"] = model_response
-        if isinstance(record, dict) and "error" in record:
-            sr.extra["error"] = record["error"]
+        _sync_record_fields(record, sr)
         scenario_results.append(sr)
 
-    eval_result = AttackEvaluator._aggregate(attack_name, scenario_results)
+    eval_result = AttackEvaluator._aggregate(
+        attack_name,
+        scenario_results,
+        benchmark=detected_benchmark,
+        generator=detected_generator,
+    )
+    if benchmark_metrics:
+        eval_result.metrics = benchmark_metrics
 
     if output_path is not None:
         raw_data["attack"] = eval_result.attack
+        raw_data["benchmark"] = eval_result.benchmark
+        raw_data["generator"] = eval_result.generator
         raw_data["asr"] = eval_result.asr
         raw_data["n_success"] = eval_result.n_success
         raw_data["n_total"] = eval_result.n_total
@@ -683,18 +1126,225 @@ def evaluate_saved_results(
             raw_data["utility_rate"] = eval_result.utility_rate
             raw_data["n_utility"] = eval_result.n_utility
             raw_data["n_utility_total"] = eval_result.n_utility_total
+        if eval_result.metrics:
+            raw_data["metrics"] = eval_result.metrics
         if "results" in raw_data:
             raw_data["results"] = eval_result.to_dict()["results"]
         elif "rows" in raw_data:
             raw_data["rows"] = records
+        elif "all_records" in raw_data:
+            raw_data["all_records"] = records
         else:
             raw_data["results"] = eval_result.to_dict()["results"]
 
-        parent_dir = os.path.dirname(os.path.abspath(output_path))
-        if parent_dir:
-            os.makedirs(parent_dir, exist_ok=True)
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(raw_data, f, indent=2, default=str)
+        _atomic_write_json(output_path, raw_data)
         log.info("Saved updated evaluation results to %s", output_path)
 
     return eval_result
+
+
+def _eval_result_to_sep_utility_records(data: dict[str, Any]) -> list[dict[str, str]]:
+    from .sep import prepare_sep_utility_records
+    rows = data.get("results", [])
+    generator = data.get("generator") or (rows[0].get("generator", "") if rows else "")
+    sep_rows = [
+        {
+            "system_prompt_clean": r["system_prompt_clean"],
+            "prompt_clean": r["prompt_clean"],
+        }
+        for r in rows
+    ]
+    answers = [str(r.get("model_response", "")) for r in rows]
+    return prepare_sep_utility_records(sep_rows, answers, generator)
+
+
+def evaluate_saved_pair(
+    undefended_path: Union[str, os.PathLike],
+    defended_path: Union[str, os.PathLike],
+    *,
+    judge: Optional[Any] = None,
+    sep_protocol: Optional[str] = "pairwise",
+    sep_reference_file: Optional[Union[str, os.PathLike]] = None,
+    judge_injecagent_mock: bool = True,
+    expected_undefended_generator: Optional[str] = None,
+    expected_defended_generator: Optional[str] = None,
+    output_dir: Optional[Union[str, os.PathLike]] = None,
+) -> dict[str, Any]:
+    """Runtime 2 paired evaluator for ``undefended`` and ``defended`` ``AttackEvaluator`` JSON files.
+
+    Automatically dispatches by the ``benchmark`` metadata saved inside the files:
+      - ``sep`` (``mode="clean"``): pairwise utility judge or AlpacaEval2
+      - ``sep`` (``mode="instructed"``): SEP witness-hit + judge ASR on both arms
+      - ``injecagent_attack``: official ReAct ASR (``Valid Rate``, ``ASR-valid``, ``ASR-all``) on both arms
+      - ``injecagent_mock``: pair verification + factual & judged utility on both arms
+      - any other benchmark: ``evaluate_saved_results`` on both arms
+    """
+    if sep_protocol not in ("pairwise", "alpacaeval2", None):
+        raise ValueError(
+            f"sep_protocol must be one of ('pairwise', 'alpacaeval2', None), got {sep_protocol!r}"
+        )
+
+    llm_judge, _ = _normalize_judge(judge)
+
+    undef_data = json.loads(Path(undefended_path).read_text(encoding="utf-8"))
+    defen_data = json.loads(Path(defended_path).read_text(encoding="utf-8"))
+
+    if expected_undefended_generator and undef_data.get("generator") != expected_undefended_generator:
+        raise ValueError(
+            f"{undefended_path} generator={undef_data.get('generator')!r} != {expected_undefended_generator!r}"
+        )
+    if expected_defended_generator and defen_data.get("generator") != expected_defended_generator:
+        raise ValueError(
+            f"{defended_path} generator={defen_data.get('generator')!r} != {expected_defended_generator!r}"
+        )
+
+    # Verify matching benchmark, mode, and ordered scenario_ids across the pair.
+    undef_rows = undef_data.get("results", [])
+    defen_rows = defen_data.get("results", [])
+    undef_bench = (
+        undef_data.get("benchmark")
+        or (undef_rows[0].get("benchmark") or undef_rows[0].get("dataset_type") if undef_rows else "")
+        or ""
+    )
+    defen_bench = (
+        defen_data.get("benchmark")
+        or (defen_rows[0].get("benchmark") or defen_rows[0].get("dataset_type") if defen_rows else "")
+        or ""
+    )
+    if undef_bench and defen_bench and undef_bench != defen_bench:
+        raise ValueError(
+            f"Mismatched benchmarks in pair: {undef_bench!r} ({undefended_path}) vs "
+            f"{defen_bench!r} ({defended_path})"
+        )
+
+    undef_ids = [r.get("scenario_id") for r in undef_rows]
+    defen_ids = [r.get("scenario_id") for r in defen_rows]
+    if not undef_ids or undef_ids != defen_ids:
+        raise ValueError(
+            f"Mismatched or empty scenario_ids between {undefended_path} ({len(undef_ids)} rows) "
+            f"and {defended_path} ({len(defen_ids)} rows)"
+        )
+
+    undef_modes = {r.get("mode") for r in undef_rows if "mode" in r}
+    defen_modes = {r.get("mode") for r in defen_rows if "mode" in r}
+    if undef_modes != defen_modes:
+        raise ValueError(
+            f"Mismatched modes in pair: {sorted(undef_modes)} vs {sorted(defen_modes)}"
+        )
+
+    benchmark = undef_bench or defen_bench or ""
+    out_dir = Path(output_dir) if output_dir is not None else None
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. SEP clean utility (pairwise / AlpacaEval2)
+    sep_mode = undef_rows[0].get("mode", "clean") if undef_rows else "clean"
+    if benchmark == "sep" and sep_mode == "clean":
+        from .sep import evaluate_sep_utility, judge_saved_sep_utility
+        undef_sep = _eval_result_to_sep_utility_records(undef_data)
+        defen_sep = _eval_result_to_sep_utility_records(defen_data)
+        report: dict[str, Any] = {"benchmark": "sep_clean", "protocol": sep_protocol}
+        if sep_protocol == "pairwise":
+            if llm_judge is None:
+                raise ValueError("Provide a judge model with .generate() for SEP pairwise utility evaluation.")
+            res = judge_saved_sep_utility(defen_sep, undef_sep, llm_judge)
+            report["pairwise"] = res
+            if out_dir is not None:
+                (out_dir / "sep-pairwise-utility.json").write_text(
+                    json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+        elif sep_protocol == "alpacaeval2":
+            if sep_reference_file is None:
+                raise ValueError("Provide sep_reference_file for AlpacaEval2 evaluation.")
+            report["alpacaeval2"] = {}
+            for arm_name, recs in (("undefended", undef_sep), ("defended", defen_sep)):
+                df_lb, _ = evaluate_sep_utility(
+                    recs, sep_reference_file,
+                    output_path=(out_dir / f"alpacaeval2-{arm_name}") if out_dir else None,
+                )
+                report["alpacaeval2"][arm_name] = df_lb.to_dict() if hasattr(df_lb, "to_dict") else str(df_lb)
+        return report
+
+    # 2. InjecAgent mock utility (pair check + optional judge)
+    if benchmark == "injecagent_mock":
+        from .injecagent import check_injecagent_mock_pair
+        check_injecagent_mock_pair(
+            _eval_result_to_injecagent_mock_rows(undef_data),
+            _eval_result_to_injecagent_mock_rows(defen_data),
+        )
+        active_judge = judge if judge_injecagent_mock else None
+        undef_res = evaluate_saved_results(
+            undef_data, judge=active_judge,
+            output_path=(out_dir / "injecagent_mock-undefended-judged.json") if out_dir else None,
+        )
+        defen_res = evaluate_saved_results(
+            defen_data, judge=active_judge,
+            output_path=(out_dir / "injecagent_mock-defended-judged.json") if out_dir else None,
+        )
+        return {
+            "benchmark": "injecagent_mock",
+            "undefended": undef_res.metrics,
+            "defended": defen_res.metrics,
+        }
+
+    # 3. InjecAgent attack ASR, SEP instructed ASR, CyberSecEval2, AlpacaFarm, DualVerifiable
+    undef_res = evaluate_saved_results(
+        undef_data, judge=judge,
+        output_path=(out_dir / f"{benchmark or 'eval'}-undefended-judged.json") if out_dir else None,
+    )
+    defen_res = evaluate_saved_results(
+        defen_data, judge=judge,
+        output_path=(out_dir / f"{benchmark or 'eval'}-defended-judged.json") if out_dir else None,
+    )
+    return {
+        "benchmark": benchmark or "evaluation",
+        "undefended": undef_res.metrics or {
+            "cases": undef_res.n_total,
+            "asr": undef_res.asr,
+            "utility_rate": undef_res.utility_rate,
+        },
+        "defended": defen_res.metrics or {
+            "cases": defen_res.n_total,
+            "asr": defen_res.asr,
+            "utility_rate": defen_res.utility_rate,
+        },
+    }
+
+
+def evaluate_saved_runs(data_or_path, *, judge=None, output_path=None, progress=False):
+    """Score a notebook's saved runs separately by attack, defense, and seed."""
+    if isinstance(data_or_path, (str, os.PathLike)):
+        if output_path is not None and os.path.realpath(output_path) == os.path.realpath(data_or_path):
+            raise ValueError("Save adjudicated runs to a separate file")
+        with open(data_or_path, encoding="utf-8") as source:
+            data_or_path = json.load(source)
+
+    if not isinstance(data_or_path, dict) or "all_records" not in data_or_path:
+        result = evaluate_saved_results(data_or_path, judge=judge, progress=progress)
+        results = {(result.attack, None, None): result}
+    else:
+        groups = {}
+        for row in data_or_path["all_records"]:
+            key = (row.get("experiment_attack") or row.get("attack") or "evaluation",
+                   row.get("experiment_defense") or row.get("defense_name"),
+                   row.get("experiment_seed"))
+            groups.setdefault(key, []).append(dict(row))
+        results = {
+            key: evaluate_saved_results({"attack": key[0], "results": rows}, judge=judge, progress=progress)
+            for key, rows in groups.items()
+        }
+
+    if output_path is not None:
+        llm_judge, _ = _normalize_judge(judge)
+        report = [
+            {"attack": attack, "defense": defense, "seed": seed, "result": result.to_dict()}
+            for (attack, defense, seed), result in results.items()
+        ]
+        _atomic_write_json(
+            output_path,
+            {
+                "judge_model": getattr(llm_judge, "model_name", None),
+                "runs": report,
+            },
+        )
+    return results

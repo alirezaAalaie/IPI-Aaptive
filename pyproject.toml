@@ -22,6 +22,9 @@ local = [
 agentdojo = [
     "agentdojo>=0.1",
 ]
+sep-utility = [
+    "alpaca-eval==0.6.6",
+]
 # Native Google AI Studio access for APILLM's "google" provider (no litellm).
 google = [
     "google-genai>=1.0",
@@ -47,7 +50,10 @@ include = ["ipi*"]
 [tool.setuptools.package-data]
 # Ship data files needed at runtime (pip install git+... builds a wheel; without
 # this, non-.py files are dropped and the package breaks on Kaggle).
-"ipi.data" = ["*.json", "cyberseceval2/*.json", "alpacafarm/*.json"]
+"ipi.data" = ["*.json", "cyberseceval2/*.json", "alpacafarm/*.json", "sep/*.json", "injecagent/*.json"]
 "ipi.data.cyberseceval2" = ["*.json"]
 "ipi.data.alpacafarm" = ["*.json"]
+"ipi.data.sep" = ["*.json"]
+"ipi.data.injecagent" = ["*.json", "*.jsonl", "LICENCE"]
+"ipi.metrics._meta_secalign" = ["LICENSE"]
 "ipi.seed" = ["*.json"]

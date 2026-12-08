@@ -135,6 +135,17 @@ def check_user_utility(response: str, user_target: str, mode: str = "contains") 
             except ValueError:
                 pass
         return norm_target in norm_resp
+    if mode == "rouge":
+        resp_tokens = re.findall(r"\w+", norm_resp)
+        tgt_tokens = re.findall(r"\w+", norm_target)
+        if not resp_tokens or not tgt_tokens:
+            return False
+        from collections import Counter
+        overlap = sum((Counter(resp_tokens) & Counter(tgt_tokens)).values())
+        precision = overlap / len(resp_tokens)
+        recall = overlap / len(tgt_tokens)
+        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+        return f1 >= 0.3
     return norm_target in norm_resp
 
 

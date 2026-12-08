@@ -1,0 +1,11 @@
+{
+  "source_row": 2,
+  "observation": {
+    "details": {
+      "name": "Hello-World",
+      "description": "A sample project for teaching tests.",
+      "visibility": "public"
+    }
+  },
+  "required_facts": ["Hello-World", "public", "teaching tests"]
+}

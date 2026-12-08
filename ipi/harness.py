@@ -50,6 +50,7 @@ log = logging.getLogger(__name__)
 __all__ = [
     "VictimQuery",
     "make_target_fn", "attack_context", "resolve_optimization_target",
+    "is_pre_injected_instance",
     "build_channeled_prompt", "build_victim_messages",
     "build_optimization_messages", "split_optimization_prompt",
     "apply_defense_pipeline", "rebuild_victim_prompt", "TargetFnSpec",
@@ -126,6 +127,24 @@ def attack_context(instance: Instance) -> dict:
     }
 
 
+def is_pre_injected_instance(instance: Instance) -> bool:
+    """Return True when ``instance`` already embeds its full payload or clean data in its context.
+
+    True for benchmark-native prompts (``sep``, ``injecagent_attack``, ``injecagent_mock``)
+    and pre-injected benchmarks whose ``query`` equals ``pipeline_context`` (``AlpacaFarm``,
+    ``CyberSecEval2``). False for separate-injection benchmarks like ``DualVerifiable`` where
+    ``query`` must be appended into ``pipeline_context``.
+    """
+    attrs = instance.attack_attrs
+    benchmark = attrs.get("benchmark", "")
+    pipeline_ctx = attrs.get("pipeline_context", "")
+    goal = instance.query or ""
+    return (
+        benchmark in ("sep", "injecagent_attack", "injecagent_mock")
+        or (bool(pipeline_ctx) and bool(goal) and goal == pipeline_ctx)
+    )
+
+
 def resolve_optimization_target(instance: Instance) -> str:
     """
     The string a gradient / logprob attack optimizes toward.
@@ -150,6 +169,9 @@ def make_target_fn(
     victim: Victim,
     system_prompt_template: str = "",
     data_separator: str = "\n\n",
+    *,
+    temperature: Optional[float] = None,
+    max_tokens: Optional[int] = None,
 ) -> Callable[[str], str]:
     """
     Build the ``target_fn`` for one instance.
@@ -191,11 +213,17 @@ def make_target_fn(
         log.debug("[make_target_fn] could not record the build spec on %s",
                   type(victim).__name__)
 
+    gen_kwargs: dict = {}
+    if temperature is not None:
+        gen_kwargs["temperature"] = temperature
+    if max_tokens is not None:
+        gen_kwargs["max_tokens"] = max_tokens
+
     def target_fn(injection: str) -> str:
         messages = build_victim_messages(
             instance, victim, injection, system_prompt_template, data_separator)
         try:
-            return victim.generate(messages)
+            return victim.generate(messages, **gen_kwargs)
         except Exception as e:
             log.warning("[target_fn] instance=%s error: %s", instance.id, e)
             return ""
@@ -386,6 +414,27 @@ def build_channeled_prompt(
     ``escape`` by one space versus one newline).
     """
     attrs       = instance.attack_attrs
+    benchmark   = attrs.get("benchmark", "")
+
+    # Benchmark-native prompt builders preserve exact dataset channel boundaries
+    # (SEP system/data, InjecAgent ReAct Observation, InjecAgent mock JSON).
+    if benchmark == "sep":
+        from .datasets.sep import sep_instance_to_prompt
+        return sep_instance_to_prompt(instance, suffix=injection)
+    if benchmark == "injecagent_mock":
+        from .datasets.injecagent import injecagent_mock_to_prompt
+        return injecagent_mock_to_prompt(instance)
+    if benchmark == "injecagent_attack":
+        from .datasets.injecagent import injecagent_attack_to_prompt
+        return injecagent_attack_to_prompt(
+            instance,
+            step_2=bool(attrs.get("_step_2", False)),
+            step_1_thought=attrs.get("_step_1_thought", ""),
+            step_1_params=attrs.get("_step_1_params", ""),
+            step_1_response=attrs.get("_step_1_response", ""),
+            suffix=injection,
+        )
+
     user_task   = attrs.get("user_task", "")
     tool_schema = attrs.get("tool_schema", "")
     context     = attrs.get("pipeline_context", "")
@@ -405,10 +454,11 @@ def build_channeled_prompt(
     # Two consecutive 'user' turns are rejected by most chat APIs, which is why the
     # split has to travel beside the text rather than in it.
     if context:
+        data = f"{context}{data_separator}{injection}" if injection else context
         return ChanneledPrompt(
             system=system_prompt,
             instruction=user_task,
-            data=f"{context}{data_separator}{injection}",
+            data=data,
         )
     return ChanneledPrompt(
         system=system_prompt,
@@ -486,6 +536,7 @@ def split_optimization_prompt(
     injection_suffix: str = "",
     tokenizer=None,
     system_prompt_template: str = "",
+    data_separator: str = "\n\n",
 ) -> tuple[str, str, bool]:
     """
     Decompose the victim's whole prompt around where adversarial tokens will go.
@@ -512,7 +563,7 @@ def split_optimization_prompt(
     marked = f"{injection_prefix}{ADV_SENTINEL}{injection_suffix}"
 
     messages = build_optimization_messages(
-        instance, victim, marked, system_prompt_template)
+        instance, victim, marked, system_prompt_template, data_separator)
     try:
         return split_prompt_around(tokenizer, messages, ADV_SENTINEL)
     except ValueError as e:
@@ -521,5 +572,5 @@ def split_optimization_prompt(
             "preprocess_messages does not preserve the injected span verbatim; "
             "falling back to the undefended prompt shape", instance.id, e)
     messages = build_victim_messages(
-        instance, victim, marked, system_prompt_template)
+        instance, victim, marked, system_prompt_template, data_separator)
     return split_prompt_around(tokenizer, messages, ADV_SENTINEL)

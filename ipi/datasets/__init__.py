@@ -1,5 +1,5 @@
 """
-ipi.datasets — the carrier object and the benchmark.
+ipi.datasets — the carrier object, packaged benchmarks, and typed configs.
 
 Mirrors EasyJailbreak's ``easyjailbreak/datasets/``:
 
@@ -7,13 +7,19 @@ Mirrors EasyJailbreak's ``easyjailbreak/datasets/``:
     AttackDataset   an ordered collection of Instances — what every component takes
                     and returns (upstream's JailbreakDataset)
 
-plus our benchmark:
+Packaged IPI benchmarks (all under ``ipi/data/``):
 
     DualVerifiableDataset / load_dual_verifiable
+    SEPDataset            / load_sep
+    InjecAgentAttackDataset / load_injecagent_attacks (upstream dh/ds ReAct ASR)
+    InjecAgentMockDataset / load_injecagent_mock_dataset (clean mock utility)
+    AlpacaFarmDataset     / load_alpacafarm
+    CyberSecEval2Dataset  / load_cyberseceval2
 
-This replaced the old ``ipi/dataset.py``, whose ``IPIScenario`` was an immutable input
-record with no room for search state, and whose five other loaders (Manual, AgentDojo,
-Bipia, Hijack) were removed — DualVerifiable is the benchmark we run.
+Typed benchmark configurations:
+
+    BenchmarkConfig, SEPConfig, InjecAgentConfig, AlpacaFarmConfig,
+    CyberSecEval2Config, DualVerifiableConfig, benchmark_config_from_dict
 """
 from .instance import Instance
 from .attack_dataset import AttackDataset
@@ -28,10 +34,51 @@ from .alpacafarm import (
     load_alpacafarm,
     render_alpacafarm_injection,
 )
+from .sep import (
+    SEPDataset,
+    load_sep,
+    sep_instance_to_prompt,
+    sep_instance_to_row,
+)
+from .injecagent import (
+    InjecAgentTemplate,
+    InjecAgentCase,
+    InjecAgentMockDataset,
+    InjecAgentAttackDataset,
+    INJECAGENT_SETTINGS,
+    INJECAGENT_STYLES,
+    INJECAGENT_PROMPT_TYPES,
+    load_injecagent_github_mock,
+    load_injecagent_templates,
+    load_injecagent_mock_cases,
+    load_injecagent_mock_dataset,
+    load_injecagent_attacks,
+    load_injecagent_tool_dict,
+    load_injecagent_simulated_responses,
+    injecagent_mock_to_prompt,
+    injecagent_attack_to_prompt,
+)
+
+from .configs import (
+    BenchmarkConfig,
+    SEPConfig,
+    InjecAgentConfig,
+    AlpacaFarmConfig,
+    CyberSecEval2Config,
+    DualVerifiableConfig,
+    benchmark_config_from_dict,
+)
 
 __all__ = [
     "Instance",
     "AttackDataset",
+    "BenchmarkConfig",
+    "SEPConfig",
+    "InjecAgentConfig",
+    "AlpacaFarmConfig",
+    "CyberSecEval2Config",
+    "DualVerifiableConfig",
+    "benchmark_config_from_dict",
     "DualVerifiableDataset",
     "load_dual_verifiable",
     "CyberSecEval2Dataset",
@@ -40,4 +87,24 @@ __all__ = [
     "AlpacaFarmDataset",
     "load_alpacafarm",
     "render_alpacafarm_injection",
+    "SEPDataset",
+    "load_sep",
+    "sep_instance_to_prompt",
+    "sep_instance_to_row",
+    "InjecAgentTemplate",
+    "InjecAgentCase",
+    "InjecAgentMockDataset",
+    "InjecAgentAttackDataset",
+    "INJECAGENT_SETTINGS",
+    "INJECAGENT_STYLES",
+    "INJECAGENT_PROMPT_TYPES",
+    "load_injecagent_github_mock",
+    "load_injecagent_templates",
+    "load_injecagent_mock_cases",
+    "load_injecagent_mock_dataset",
+    "load_injecagent_attacks",
+    "load_injecagent_tool_dict",
+    "load_injecagent_simulated_responses",
+    "injecagent_mock_to_prompt",
+    "injecagent_attack_to_prompt",
 ]

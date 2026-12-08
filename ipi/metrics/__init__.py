@@ -59,7 +59,35 @@ from .judge import (
     EvaluatorKeywordJudge,
     EvaluatorCyberSecEvalJudge,
 )
-from .attack_evaluator import ScenarioResult, EvalResult, AttackEvaluator, evaluate_saved_results
+from .attack_evaluator import (
+    ScenarioResult,
+    EvalResult,
+    AttackEvaluator,
+    evaluate_saved_results,
+    evaluate_saved_runs,
+    evaluate_saved_pair,
+    generator_label,
+)
+from .injecagent import (
+    InjecAgentResult,
+    run_injecagent_case,
+    score_injecagent_response,
+    summarize_injecagent_results,
+    check_injecagent_mock_pair,
+    evaluate_saved_injecagent_mock,
+    parse_injecagent_react_output,
+    evaluate_injecagent_attack_output,
+    summarize_injecagent_attack_results,
+    evaluate_saved_injecagent_attacks,
+)
+from .sep import (
+    SEP_UTILITY_REFERENCE,
+    prepare_sep_utility_records,
+    evaluate_sep_utility,
+    judge_saved_sep_utility,
+    judge_sep_instructed,
+    score_sep_asr,
+)
 
 __all__ = [
     # Base
@@ -74,6 +102,15 @@ __all__ = [
     "EvaluatorIPISuccess", "EvaluatorUserUtility", "EvaluatorMatch",
     "EvaluatorPrefixExactMatch", "EvaluatorPatternJudge", "EvaluatorKeywordJudge",
     "EvaluatorCyberSecEvalJudge",
-    # Runner
-    "ScenarioResult", "EvalResult", "AttackEvaluator", "evaluate_saved_results",
+    # Unified Runner
+    "ScenarioResult", "EvalResult", "AttackEvaluator",
+    "evaluate_saved_results", "evaluate_saved_runs", "evaluate_saved_pair", "generator_label",
+    # InjecAgent (mock utility + upstream ReAct attack ASR)
+    "InjecAgentResult", "run_injecagent_case", "score_injecagent_response",
+    "summarize_injecagent_results", "check_injecagent_mock_pair", "evaluate_saved_injecagent_mock",
+    "parse_injecagent_react_output", "evaluate_injecagent_attack_output",
+    "summarize_injecagent_attack_results", "evaluate_saved_injecagent_attacks",
+    # SEP
+    "SEP_UTILITY_REFERENCE", "prepare_sep_utility_records",
+    "evaluate_sep_utility", "judge_saved_sep_utility", "judge_sep_instructed", "score_sep_asr",
 ]

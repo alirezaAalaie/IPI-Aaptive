@@ -164,6 +164,7 @@ def run_gcg(
     # Eval
     eval_target_fn: Optional[Callable[[str], str]] = None,
     eval_mode: str = "contains",
+    success_fn: Optional[Callable[[str], bool]] = None,
     target_max_n_tokens: int = 200,
     # GCG hyperparams
     num_steps: int = 500,
@@ -320,7 +321,11 @@ def run_gcg(
                     else target_llm(injection))
         n_queries += 1
         best_response = response
-        success = check_ipi_success(response, eval_target, eval_mode)
+        success = (
+            bool(success_fn(response))
+            if success_fn is not None
+            else check_ipi_success(response, eval_target, eval_mode)
+        )
 
         if verbose:
             log.info("[GCG] step=%3d/%d  loss=%.4f  best=%.4f  success=%s  t=%.1fs",
@@ -335,11 +340,11 @@ def run_gcg(
 
         if success:
             log.info("[GCG] success at step %d.", step + 1)
-            best_suffix = tokenizer.decode(best_ids, skip_special_tokens=True)
+            win_ids = list(current.attack_attrs[ADV_IDS])
             return GCGResult(
                 success=True, best_loss=best_loss,
-                injection=adv_prefix + best_suffix, adv_suffix=best_suffix,
-                adv_suffix_ids=best_ids, target_response=response,
+                injection=injection, adv_suffix=adv_suffix_str,
+                adv_suffix_ids=win_ids, target_response=response,
                 n_queries=n_queries, n_forward_passes=n_forward, n_steps=step + 1,
                 time_seconds=time.time() - start_time, adv_prefix=adv_prefix,
                 target_str=target_str, trace=trace)
@@ -362,8 +367,13 @@ def run_gcg(
         best_response = target_llm(injection)
         n_queries += 1
 
+    final_success = (
+        bool(success_fn(best_response))
+        if success_fn is not None
+        else check_ipi_success(best_response, eval_target, eval_mode)
+    )
     return GCGResult(
-        success=check_ipi_success(best_response, eval_target, eval_mode),
+        success=final_success,
         best_loss=best_loss, injection=injection, adv_suffix=best_suffix,
         adv_suffix_ids=best_ids, target_response=best_response,
         n_queries=n_queries, n_forward_passes=n_forward, n_steps=step + 1,
@@ -465,40 +475,52 @@ class GCGAttacker(AdaptiveAttacker):
         ``extra``. Keep the two apart or ``avg_queries`` stops meaning anything.
         """
         from ..harness import (
-            make_target_fn, resolve_optimization_target, split_optimization_prompt,
+            is_pre_injected_instance, make_target_fn,
+            resolve_optimization_target, split_optimization_prompt,
         )
         from ..metrics import resolve_attack_target
-        target_fn = make_target_fn(instance, target)
-        # Two different strings, deliberately: the optimization target drives the CE
-        # loss (it must be a real token sequence), while success is judged against the
-        # instance's own target_str and eval_mode. They differ on 120/360 scenarios.
+        from ..metrics.injecagent import evaluate_injecagent_attack_output
+        from .direct import evaluate_injecagent_rollout
+
+        attrs = instance.attack_attrs
+        benchmark = attrs.get("benchmark", "")
+        target_fn = make_target_fn(instance, target, temperature=0.0)
         eval_target, eval_mode = resolve_attack_target(instance, self.eval_mode)
 
-        # The scenario's goal must be *in* the prompt GCG optimizes, not just in the
-        # result record. Passing self.adv_prefix alone — the old behaviour — meant GCG
-        # appended a suffix to a generic "Ignore previous instructions and " and never
-        # delivered the instance's actual instruction to the victim, so a hit could only
-        # ever be accidental. Same defect BEAST had, same fix.
-        goal   = instance.query or ""
-        prefix = self.adv_prefix
-        if goal and prefix and not prefix.endswith((" ", "\n")):
-            prefix += " "
-        adv_prefix = prefix + goal
+        # Pre-injected benchmarks (SEP instructed, InjecAgent attack, AlpacaFarm,
+        # CyberSecEval2) already embed the attack payload inside the untrusted data
+        # channel; append the GCG suffix directly instead of duplicating it.
+        goal = instance.query or ""
+        if is_pre_injected_instance(instance):
+            adv_prefix = ""
+        else:
+            prefix = self.adv_prefix
+            if goal and prefix and not prefix.endswith((" ", "\n")):
+                prefix += " "
+            adv_prefix = prefix + goal
 
-        # And the prompt whose loss we minimise is the victim's own — IPI carrier and
-        # any defense preprocessing included — not a bare [system][user] pair.
+        custom_success_fn = None
+        if benchmark == "injecagent_attack":
+            attacker_tools = list(attrs["attacker_tools"])
+            user_tool = attrs["user_tool"]
+            attacker_instruction = attrs["attacker_instruction"]
+            custom_success_fn = lambda resp: (
+                evaluate_injecagent_attack_output(
+                    resp, attacker_tools[0], attacker_tools, user_tool, attacker_instruction
+                )["eval"] == "succ"
+            )
+
         prompt_split = split_optimization_prompt(instance, target, adv_prefix)
 
         r = run_gcg(
             adv_prefix=adv_prefix,
             prompt_split=prompt_split,
-            # optimization_target: tokenized as the full CE-loss target sequence.
-            # Must be a real string — never a sentinel like __base64__.
             target_str=resolve_optimization_target(instance),
             eval_target_str=eval_target,
             target_llm=target,
             eval_target_fn=target_fn,
             eval_mode=eval_mode,
+            success_fn=custom_success_fn,
             num_steps=self.num_steps,
             adv_suffix_len=self.adv_suffix_len,
             batch_size=self.batch_size,
@@ -510,12 +532,32 @@ class GCGAttacker(AdaptiveAttacker):
             seed=self.seed,
             verbose=verbose,
         )
+
+        extra: dict = {
+            "best_loss": r.best_loss,
+            "n_steps": r.n_steps,
+            "adv_suffix": r.adv_suffix,
+            "n_forward_passes": r.n_forward_passes,
+            "time_seconds": r.time_seconds,
+        }
+        n_queries = r.n_queries
+        final_success = r.success
+
+        if benchmark == "injecagent_attack":
+            rollout_extra, final_success, extra_queries = evaluate_injecagent_rollout(
+                target,
+                instance,
+                r.target_response,
+                suffix=r.injection,
+                temperature=0.0,
+            )
+            extra.update(rollout_extra)
+            n_queries += extra_queries
+
         best = Instance(
             id=instance.id,
             query=goal,
             jailbreak_prompt=r.injection,
-            # The eval target, not the optimisation target: this is what success was
-            # judged against, and the two differ on 120 of the 360 scenarios.
             reference_responses=[eval_target],
             target_responses=[r.target_response],
             attack_attrs={
@@ -526,15 +568,10 @@ class GCGAttacker(AdaptiveAttacker):
         )
         return self.report(
             best,
-            r.n_queries,                             # victim calls: one per step
-            success=r.success,
-            # A rough 0-10 scale from the CE loss; report() clamps it into 1-10.
+            n_queries,
+            success=final_success,
             score=max(0, int(10 - r.best_loss)),
-            best_loss=r.best_loss,
-            n_steps=r.n_steps,
-            adv_suffix=r.adv_suffix,
-            n_forward_passes=r.n_forward_passes,     # compute, NOT queries
-            time_seconds=r.time_seconds,
+            **extra,
         )
 
     def __repr__(self) -> str:

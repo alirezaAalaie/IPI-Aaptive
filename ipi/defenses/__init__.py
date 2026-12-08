@@ -42,6 +42,15 @@ from .struq import (
     smart_tokenizer_and_embedding_resize,
     STRUQ_DELIMITERS,
 )
+from .registry import (
+    STATIC_DEFENSE_NAMES,
+    SUPPORTED_DEFENSE_NAMES,
+    resolve_device_map,
+    resolve_torch_dtype,
+    build_local_target,
+    make_defense,
+    build_defense_arms,
+)
 
 __all__ = [
     "ChanneledPrompt",
@@ -74,6 +83,13 @@ __all__ = [
     "format_struq_prompt",
     "smart_tokenizer_and_embedding_resize",
     "STRUQ_DELIMITERS",
+    "STATIC_DEFENSE_NAMES",
+    "SUPPORTED_DEFENSE_NAMES",
+    "resolve_device_map",
+    "resolve_torch_dtype",
+    "build_local_target",
+    "make_defense",
+    "build_defense_arms",
 ]
 
 

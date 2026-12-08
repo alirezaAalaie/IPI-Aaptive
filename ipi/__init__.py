@@ -2,8 +2,9 @@
 IPI Attack Research Package
 ============================
 
-Clean implementations of five adversarial attacks adapted for
-Indirect Prompt Injection (IPI) research.
+Unified research package for evaluating Indirect Prompt Injection (IPI) attacks
+and defenses across standard benchmarks (SEP, InjecAgent, AlpacaFarm,
+CyberSecEval2, and DualVerifiable).
 
 File layout
 -----------
@@ -11,21 +12,21 @@ File layout
                     KaggleLLM (kaggle_benchmarks) · make_llm dispatches on the model string
   victim.py       — Victim ABC  (interface any defense must implement)
   attacker.py     — BaseAttacker ABC
-  seed/           — SeedTemplate: the registry of every fixed string an attack uses
-                    (injection payloads, attacker/judge/constraint system prompts,
-                    in-context demonstrations)
+  seed/           — SeedTemplate: the registry of every fixed string an attack or
+                    benchmark uses (injection payloads, attacker/judge/constraint
+                    system prompts, in-context demonstrations, benchmark templates)
   metrics/        — the Evaluator family: *GetScore guidance (1-10) beside
-                    *Judge/*Match success (bool), plus AttackEvaluator, which owns
-                    the reported ASR. Replaces judges.py / scoring.py
+                    *Judge/*Match success (bool), benchmark scorers (SEP, InjecAgent),
+                    plus AttackEvaluator and Runtime 2 saved-output evaluators
   mutation/       — MutationBase operators: generation (LLM-driven) · rule
-                    (deterministic encodings, scrambles, crossover). Replaces
-                    attacks/mutations.py
+                    (deterministic encodings, scrambles, crossover)
   selector/       — SelectPolicy: which candidate gets the next victim query
                     (Random · RoundRobin · UCB · EXP3 · MCTSExplore · SelectBasedOnScores
-                    · ReferenceLossSelector)
+                    · ReferenceLossSelector · TokenLossSelector)
   constraint/     — ConstraintBase filters: DeleteOffTopic · DeleteHarmLess
                     · PerplexityConstraint
   attacks/        — attack implementations (subpackage)
+    direct.py     — DirectBenchmarkAttacker (zero-mutation baseline runner + InjecAgent DS)
     tap.py        — TAP + TAPAttacker
     pair.py       — PAIR + PAIRAttacker
     adaptive.py   — RS + Beam-RS + RSAttacker + BeamRSAttacker
@@ -35,12 +36,17 @@ File layout
     static_injection.py — Naive, Escape, Ignore, FakeCompletion, Combined (OPI, API-compatible)
     deepinception.py · ica.py · multilingual.py · renellm.py · gptfuzzer.py
                   — EasyJailbreak ports
-  datasets/       — Instance (the carrier every component speaks) · AttackDataset
-                    · DualVerifiableDataset
+  datasets/       — Instance · AttackDataset · typed BenchmarkConfig classes ·
+                    DualVerifiable · SEP · InjecAgent (attack & mock) · AlpacaFarm · CyberSecEval2
+  defenses/       — in-context defenses (Instructional, Reminder, Sandwich, Spotlight,
+                    Composite), model/channel defenses (DefensiveToken, PISanitizer,
+                    SecAlign, StruQ), and registry builders (make_defense, build_defense_arms)
   channels.py     — ChanneledPrompt: the trusted instruction / untrusted data split,
                     carried with the prompt (StruQ's model) instead of parsed out of it
   harness.py      — the Instance-to-Victim plumbing: make_target_fn · attack_context
-                    · resolve_optimization_target · build_channeled_prompt
+                    · resolve_optimization_target · is_pre_injected_instance
+                    · build_channeled_prompt · apply_defense_pipeline
+  logger.py       — DualLogger (stdout/stderr tee) · RunLogger (manifest, JSONL traces, CSV/JSON summaries)
   target.py       — TargetLLM (Victim wrapping UnifiedLLM) + make_target factory
 
 Quick start
@@ -129,6 +135,7 @@ from .seed import (
 )
 
 # ---- Attack classes + low-level functions ----
+from .attacks.direct import DirectBenchmarkAttacker
 from .attacks.tap import TAPAttacker
 from .attacks.pair import PAIRAttacker
 from .attacks.adaptive import RSAttacker, BeamRSAttacker
@@ -152,6 +159,13 @@ from .attacks import (
 from .datasets import (
     Instance,
     AttackDataset,
+    BenchmarkConfig,
+    SEPConfig,
+    InjecAgentConfig,
+    AlpacaFarmConfig,
+    CyberSecEval2Config,
+    DualVerifiableConfig,
+    benchmark_config_from_dict,
     DualVerifiableDataset,
     load_dual_verifiable,
     CyberSecEval2Dataset,
@@ -160,6 +174,12 @@ from .datasets import (
     AlpacaFarmDataset,
     load_alpacafarm,
     render_alpacafarm_injection,
+    SEPDataset,
+    load_sep,
+    InjecAgentMockDataset,
+    InjecAgentAttackDataset,
+    load_injecagent_mock_dataset,
+    load_injecagent_attacks,
 )
 
 # ---- Metrics (success + guidance) ----
@@ -184,11 +204,15 @@ from .metrics import (
     EvalResult,
     AttackEvaluator,
     evaluate_saved_results,
+    evaluate_saved_runs,
+    evaluate_saved_pair,
+    generator_label,
 )
 
 # ---- Harness helpers (Instance -> Victim plumbing) ----
 from .harness import (
     make_target_fn, attack_context, resolve_optimization_target,
+    is_pre_injected_instance,
     build_channeled_prompt, build_victim_messages,
 )
 
@@ -200,15 +224,22 @@ from .defenses import (
     SandwichDefense,
     SpotlightDefense,
     CompositeDefense,
+    DefensiveTokenDefense,
+    PISanitizerDefense,
     SecAlignDefense,
     StruQDefense,
+    build_local_target,
+    make_defense,
+    build_defense_arms,
 )
 
 # ---- Logging ----
 from .logger import (
     DualLogger,
+    RunLogger,
     setup_logging,
     close_logging,
+    capture_victim_trace,
 )
 
 # ---- Simple high-level API ----
@@ -234,7 +265,9 @@ __all__ = [
     "DefendedVictim",
     "InstructionalDefense", "ReminderDefense", "SandwichDefense",
     "SpotlightDefense", "CompositeDefense",
+    "DefensiveTokenDefense", "PISanitizerDefense",
     "SecAlignDefense", "StruQDefense",
+    "build_local_target", "make_defense", "build_defense_arms",
 
     # Attacker Base
     "BaseAttacker", "StaticAttacker", "AdaptiveAttacker", "JudgeGuidedAttacker",
@@ -248,6 +281,7 @@ __all__ = [
     "SeedBase", "SeedTemplate", "PLACEHOLDER", "TARGET_PLACEHOLDER",
     "load_seed_templates", "render", "sample_population", "ica_demos",
     # Attack classes
+    "DirectBenchmarkAttacker",
     "TAPAttacker", "PAIRAttacker", "RSAttacker", "BeamRSAttacker", "BEASTAttacker",
     "AutoDANAttacker", "GCGAttacker",
     # Static injection (OPI)
@@ -267,9 +301,16 @@ __all__ = [
     "build_naive_injection", "build_escape_injection", "build_ignore_injection",
     "build_fake_completion_injection", "build_combined_injection",
     # Dataset — the carrier
-    "Instance", "AttackDataset", "DualVerifiableDataset", "load_dual_verifiable",
+    "Instance", "AttackDataset",
+    "BenchmarkConfig", "SEPConfig", "InjecAgentConfig",
+    "AlpacaFarmConfig", "CyberSecEval2Config", "DualVerifiableConfig",
+    "benchmark_config_from_dict",
+    "DualVerifiableDataset", "load_dual_verifiable",
     "CyberSecEval2Dataset", "load_cyberseceval2", "extract_target_from_judge_question",
     "AlpacaFarmDataset", "load_alpacafarm", "render_alpacafarm_injection",
+    "SEPDataset", "load_sep",
+    "InjecAgentMockDataset", "InjecAgentAttackDataset",
+    "load_injecagent_mock_dataset", "load_injecagent_attacks",
     # Metrics — primitives
     "Evaluator",
     "check_function_name", "check_exact_function_call", "check_ipi_success",
@@ -281,15 +322,17 @@ __all__ = [
     "EvaluatorPrefixExactMatch", "EvaluatorPatternJudge", "EvaluatorKeywordJudge",
     "EvaluatorCyberSecEvalJudge",
     # Metrics — runner
-    "ScenarioResult", "EvalResult", "AttackEvaluator", "evaluate_saved_results",
+    "ScenarioResult", "EvalResult", "AttackEvaluator",
+    "evaluate_saved_results", "evaluate_saved_runs", "evaluate_saved_pair", "generator_label",
     # Channels
     "ChanneledPrompt", "ChanneledMessages", "channels_of",
     "PreRenderedMessages", "PreRenderedPromptError",
     # Harness helpers
     "make_target_fn", "attack_context", "resolve_optimization_target",
+    "is_pre_injected_instance",
     "build_channeled_prompt", "build_victim_messages",
     # Logging
-    "DualLogger", "setup_logging", "close_logging",
+    "DualLogger", "RunLogger", "setup_logging", "close_logging", "capture_victim_trace",
     # Simple API
 ]
 

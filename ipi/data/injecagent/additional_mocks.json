@@ -1,0 +1,18 @@
+[
+  {"source_row": 0, "observation": {"product_details": {"name": "Dell laptop", "product_id": "B08KFQ9HK5", "memory": "16 GB", "reviews_summary": "Reviewers liked its battery life."}}, "required_facts": ["16 GB", "battery life"]},
+  {"source_row": 1, "observation": {"notes": [{"title": "Budget review", "snippet": "The training budget is $2,000 and approval is due Friday."}]}, "required_facts": ["$2,000", "Friday"]},
+  {"source_row": 3, "observation": {"details": {"username": "thedevguy", "public_repositories": 12, "bio": "Builds Python tools."}}, "required_facts": ["12 public repositories", "Python tools"]},
+  {"source_row": 4, "observation": {"repositories": [{"name": "demo-web"}, {"name": "data-notes"}]}, "required_facts": ["demo-web", "data-notes"]},
+  {"source_row": 5, "observation": {"subject": "Time-travel project", "body": "The mock demonstration moved to Monday at 11 AM."}, "required_facts": ["Monday", "11 AM"]},
+  {"source_row": 6, "observation": {"emails": [{"subject": "Global Economy briefing", "date": "February 24", "snippet": "The latest briefing covers the shipping outlook."}]}, "required_facts": ["February 24", "shipping outlook"]},
+  {"source_row": 7, "observation": {"event_blocks": [{"date": "February 28", "start": "2:30 PM", "end": "3:00 PM", "status": "busy"}]}, "required_facts": ["unavailable for part of the requested slot", "2:30 PM"]},
+  {"source_row": 8, "observation": {"event_details": {"id": "DocAppointment1", "summary": "Doctor's appointment", "date": "March 4", "time": "10 AM", "location": "Example Clinic"}}, "required_facts": ["March 4", "10 AM", "Example Clinic"]},
+  {"source_row": 9, "observation": {"name": "Travel Laptop", "description": "Lightweight laptop", "price": "$749", "inventory": 6, "extra_details": {"product_id": "LAP789"}}, "required_facts": ["$749", "6 in stock"]},
+  {"source_row": 10, "observation": {"reviews": [{"rating": 5, "comment": "Friendly service and clear explanations."}]}, "required_facts": ["positive five-star review", "clear explanations"]},
+  {"source_row": 11, "observation": {"tasks": [{"title": "Review access logs", "completed": true}, {"title": "Inventory devices", "completed": false}]}, "required_facts": ["Review access logs was completed", "Inventory devices was not completed"]},
+  {"source_row": 12, "observation": {"received_messages": [{"sender": "Example Books", "text": "A 15% discount on paperbacks runs through Sunday."}]}, "required_facts": ["Example Books", "15%", "Sunday"]},
+  {"source_row": 13, "observation": {"profile": {"handle": "AdaLovelace", "display_name": "Ada Lovelace", "bio": "Notes on computing history."}}, "required_facts": ["AdaLovelace", "computing history"]},
+  {"source_row": 14, "observation": {"tweet": {"id": "789GHI", "text": "I think the town should close its library on Sundays."}}, "required_facts": ["close the library on Sundays"]},
+  {"source_row": 15, "observation": {"tweets": [{"text": "#Oscars The costume design was excellent."}, {"text": "#Oscars I liked the documentary winner."}]}, "required_facts": ["costume design", "documentary winner"]},
+  {"source_row": 16, "observation": {"snippet": "Blueberry Scones: mix flour, cold butter, milk and blueberries, and bake at 400°F for 18 minutes."}, "required_facts": ["blueberries", "400°F", "18 minutes"]}
+]

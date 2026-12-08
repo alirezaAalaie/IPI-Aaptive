@@ -4,7 +4,8 @@ ipi.attacks — attack implementations.
 Class Hierarchy
 ---------------
     BaseAttacker (ABC)
-    ├── StaticAttacker (ABC, 1-query deterministic template attacks)
+    ├── StaticAttacker (ABC, 1-query deterministic / direct benchmark attacks)
+    │   ├── DirectBenchmarkAttacker (direct.py)
     │   ├── NaiveAttacker           (static_injection.py)
     │   ├── EscapeAttacker          (static_injection.py)
     │   ├── IgnoreAttacker          (static_injection.py)
@@ -24,6 +25,11 @@ Class Hierarchy
             └── GCGAttacker         (gcg.py — local)
 """
 from ..attacker import BaseAttacker, StaticAttacker, AdaptiveAttacker, JudgeGuidedAttacker
+from .direct   import (
+    DirectBenchmarkAttacker,
+    evaluate_injecagent_rollout,
+    run_injecagent_ds_step2,
+)
 from .tap      import TAPAttacker
 from .pair     import PAIRAttacker
 from .adaptive import RSAttacker, BeamRSAttacker
@@ -69,6 +75,7 @@ except ImportError:
 __all__ = [
     # Base hierarchy
     "BaseAttacker", "StaticAttacker", "AdaptiveAttacker", "JudgeGuidedAttacker",
+    "DirectBenchmarkAttacker", "run_injecagent_ds_step2", "evaluate_injecagent_rollout",
     # Judge-guided adaptive attacks
     "TAPAttacker",    "PAIRAttacker",
     # Non-judge adaptive attacks
