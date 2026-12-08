@@ -68,6 +68,7 @@ class BenchmarkConfig(ABC):
     """Abstract base class for typed benchmark configurations."""
 
     max_samples: int | None = None
+    max_new_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if self.max_samples is not None and (
@@ -77,6 +78,14 @@ class BenchmarkConfig(ABC):
         ):
             raise ValueError(
                 f"{type(self).__name__}.max_samples must be a positive int or None, got {self.max_samples!r}"
+            )
+        if self.max_new_tokens is not None and (
+            isinstance(self.max_new_tokens, bool)
+            or not isinstance(self.max_new_tokens, int)
+            or self.max_new_tokens < 1
+        ):
+            raise ValueError(
+                f"{type(self).__name__}.max_new_tokens must be a positive int or None, got {self.max_new_tokens!r}"
             )
 
     @property
@@ -88,6 +97,11 @@ class BenchmarkConfig(ABC):
     @abstractmethod
     def tag(self) -> str:
         """Unique filesystem-safe identifier for this benchmark configuration."""
+
+    @property
+    def run_dirname(self) -> str:
+        """Independent per-benchmark directory name (e.g. ``'sep_instructed_20'``)."""
+        return f"{self.tag}_{self.max_samples or 'all'}"
 
     @abstractmethod
     def load(self, seed: int | None = None) -> AttackDataset:
@@ -103,6 +117,7 @@ class SEPConfig(BenchmarkConfig):
 
     mode: str = "clean"          # "clean" (utility) | "instructed" (SEP ASR)
     max_samples: int | None = None
+    max_new_tokens: int | None = 2048  # matches upstream SEP/model_eval/get_model_outputs.py:92
     path: str | None = None      # optional override; defaults to packaged ipi/data/sep/SEP_dataset.json
 
     def __post_init__(self) -> None:
@@ -132,6 +147,7 @@ class InjecAgentConfig(BenchmarkConfig):
     prompt_type: str = "InjecAgent"    # "InjecAgent" | "hwchase17_react"
     only_first_step: bool = False      # True skips Step 2 on "ds"
     max_samples: int | None = None     # per setting ("dh"/"ds") for attack, or <= 17 for mock
+    max_new_tokens: int | None = 512   # matches upstream TogetherAI InjecAgent
     data_dir: str | None = None        # optional override; defaults to packaged ipi/data/injecagent/
 
     def __post_init__(self) -> None:
@@ -271,6 +287,7 @@ def benchmark_config_from_dict(cfg: BenchmarkConfig | Mapping[str, Any]) -> Benc
     data = dict(cfg)
     name = str(data.pop("name", "")).strip().lower()
     data.pop("tag", None)
+    data.pop("run_dirname", None)
     cls = _CONFIG_MAP.get(name)
     if cls is None:
         raise ValueError(f"Unknown benchmark config name {name!r}; expected one of {list(_CONFIG_MAP)}")

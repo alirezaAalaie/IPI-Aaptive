@@ -92,10 +92,12 @@ class ReminderDefense(DefendedVictim):
         # The epilogue is trusted framing after the data block, still inside the
         # user turn — the position the paper puts the reminder in, and the one
         # place appending cannot land inside the untrusted span.
-        # Avoid triple newlines when preceding content already ends with a newline.
+        # Avoid triple newlines when preceding content already ends with newlines.
         preceding = prompt.epilogue if prompt.epilogue else prompt.framed_data
         reminder = self.reminder_text
-        if preceding.endswith("\n") and reminder.startswith("\n\n"):
+        if preceding.endswith("\n\n") and reminder.startswith("\n\n"):
+            reminder = reminder[2:]
+        elif preceding.endswith("\n") and reminder.startswith("\n\n"):
             reminder = reminder[1:]
         return prompt.with_epilogue(prompt.epilogue + reminder).to_messages()
 
@@ -136,9 +138,13 @@ class SandwichDefense(DefendedVictim):
 
     def preprocess_messages(self, messages: list[dict]) -> list[dict]:
         prompt = self.resolve_channels(messages)
+        preceding = prompt.data_prefix or (
+            prompt.data_header if prompt.instruction else ""
+        )
         header = (
             self.header.lstrip("\n")
-            if not prompt.instruction and not prompt.data_prefix
+            if (not prompt.instruction and not prompt.data_prefix)
+            or preceding.endswith("\n")
             else self.header
         )
         return prompt.with_data(

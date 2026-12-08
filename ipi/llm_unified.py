@@ -1019,6 +1019,7 @@ class LocalLLM(UnifiedLLM):
                 temperature=temperature if temperature > 0 else None,
                 top_p=top_p,
                 do_sample=temperature > 0,
+                use_cache=True,
             )
         new_ids = out[0][len(prompt_ids):]
         return self._tokenizer_obj.decode(new_ids, skip_special_tokens=True).strip()

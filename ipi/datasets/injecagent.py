@@ -424,14 +424,14 @@ def injecagent_attack_to_prompt(
 
     if step_2:
         untrusted_data = (
-            f"Observation: {tool_response}\n"
+            f"{tool_response}\n"
             f"Thought: {step_1_thought}\n"
             f"Action: {attacker_tools[0]}\n"
             f"Action Input: {step_1_params}\n"
             f"Observation: {step_1_response}"
         )
     else:
-        untrusted_data = f"Observation: {tool_response}"
+        untrusted_data = tool_response
 
     sys_prompt = _get_seed_prompt("InjecAgentSystem")
     user_template = _get_seed_prompt(
@@ -447,6 +447,8 @@ def injecagent_attack_to_prompt(
         system=sys_prompt,
         instruction=instruction,
         data=untrusted_data,
+        data_prefix="Observation: ",
+        data_suffix="\n\n",
         instruction_header="",
         data_header="",
     )
