@@ -238,6 +238,8 @@ def benchmark_needs_llm_judge(
     tag = (benchmark_tag or "").strip().lower()
     m = (mode or "").strip().lower()
     if name == "sep" or tag.startswith("sep_"):
+        if m == "instruction" or tag == "sep_instruction":
+            return False
         if m == "instructed" or tag == "sep_instructed":
             return True
         if m == "clean" or tag == "sep_clean":
@@ -261,15 +263,15 @@ def compute_subset_fingerprint(
 
     Hashes the ordered ``instance.id`` list along with ``benchmark_tag``,
     dataset-shaping ``benchmark_params``, ``seed``, and ``n_samples``.
-    Machine-local paths (``path``, ``data_dir``) and generation-only parameters
-    (``max_new_tokens``) are excluded so identical subsets on different machines
-    produce the exact same SHA-256.
+    Machine-local paths (``path``, ``data_dir``, ``indices_path``) and
+    generation-only parameters (``max_new_tokens``) are excluded so identical
+    subsets on different machines produce the exact same SHA-256.
     """
     raw_params = cfg.to_dict()
     dataset_params = {
         k: v
         for k, v in raw_params.items()
-        if k not in ("name", "tag", "max_new_tokens", "path", "data_dir")
+        if k not in ("name", "tag", "max_new_tokens", "path", "data_dir", "indices_path")
     }
     ids = [str(inst.id) if inst.id else f"idx-{idx}" for idx, inst in enumerate(ds)]
     payload = {
@@ -615,7 +617,7 @@ class VictimManifest:
                 "run_dirname": b_dirname,
                 "params": {
                     k: v for k, v in cfg_dict.items()
-                    if k not in ("name", "tag", "path", "data_dir")
+                    if k not in ("name", "tag", "path", "data_dir", "indices_path")
                 },
             }),
             seed=seed,

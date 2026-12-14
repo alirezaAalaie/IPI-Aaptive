@@ -19,6 +19,7 @@ Key capabilities:
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import os
 import tempfile
@@ -29,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from ..llm_unified import KAGGLE_PREFIX, KaggleLLM, make_llm, run_in_kaggle_task
-from ..metrics import evaluate_saved_pair, evaluate_saved_results
+from ..metrics import evaluate_saved_pair, evaluate_saved_results, score_sep_separation
 from .base import ArtifactStore, PoolQuery, PullOptions
 from .catalog import resolve_baseline_victim
 from .local import write_summary_files
@@ -75,6 +76,47 @@ def _is_paired_job(manifest: VictimManifest, sep_protocol: str | None) -> bool:
     )
 
 
+def _manifest_n_samples(manifest: VictimManifest) -> int | None:
+    for candidate in (
+        manifest.subset.get("n_samples"),
+        manifest.artifacts.get("n_completed"),
+        manifest.artifacts.get("n_total"),
+    ):
+        if candidate is not None and not isinstance(candidate, bool):
+            return int(candidate)
+    return None
+
+
+def _find_matching_sep_instructed(
+    inst_manifest: VictimManifest,
+    pool_manifests: Sequence[VictimManifest],
+) -> VictimManifest | None:
+    """Locate a completed ``sep_instructed`` sibling matching ``inst_manifest`` for SEP Sep.↑."""
+    inst_n = _manifest_n_samples(inst_manifest)
+    inst_suffix = inst_manifest.benchmark_run_dirname.removeprefix("sep_instruction")
+    candidates: list[VictimManifest] = []
+    for cand in pool_manifests:
+        if (
+            cand.experiment_id == inst_manifest.experiment_id
+            and cand.model_slug == inst_manifest.model_slug
+            and cand.seed == inst_manifest.seed
+            and cand.attack_slug == inst_manifest.attack_slug
+            and cand.victim_slug == inst_manifest.victim_slug
+            and cand.benchmark_tag == "sep_instructed"
+            and cand.status == "completed"
+        ):
+            cand_n = _manifest_n_samples(cand)
+            if inst_n is not None and cand_n is not None and cand_n != inst_n:
+                continue
+            candidates.append(cand)
+    if not candidates:
+        return None
+    for cand in candidates:
+        if cand.benchmark_run_dirname.removeprefix("sep_instructed") == inst_suffix:
+            return cand
+    return candidates[0]
+
+
 @dataclass
 class _EvalJob:
     target: VictimManifest
@@ -85,6 +127,7 @@ class _EvalJob:
     eval_id: str
     eval_slot_key: str
     input_sha256: dict[str, str]
+    sep_data_sibling: VictimManifest | None = None
     skipped: bool = False
     existing_eval: EvalManifest | None = None
 
@@ -197,6 +240,7 @@ def evaluate_pool(
         paired = _is_paired_job(m, sep_protocol)
         baseline_manifest: VictimManifest | None = None
 
+        sep_data_sibling: VictimManifest | None = None
         if paired:
             # Do not pair a baseline against itself unless explicitly overridden.
             has_explicit_override = (
@@ -234,6 +278,8 @@ def evaluate_pool(
                 sep_protocol=sep_protocol,
                 judge_injecagent_mock=judge_injecagent_mock,
             )
+            if m.benchmark_tag == "sep_instruction":
+                sep_data_sibling = _find_matching_sep_instructed(m, all_pool_manifests)
 
         job_spec = llm_spec if needs_llm else det_spec
         job_eval_id = job_spec.eval_id(deterministic=not needs_llm)
@@ -264,6 +310,7 @@ def evaluate_pool(
                     eval_id=job_eval_id,
                     eval_slot_key=eval_slot_key,
                     input_sha256=input_sha256,
+                    sep_data_sibling=sep_data_sibling,
                     skipped=True,
                     existing_eval=existing_ev,
                 )
@@ -284,6 +331,7 @@ def evaluate_pool(
                     eval_id=effective_eval_id,
                     eval_slot_key=eval_slot_key,
                     input_sha256=input_sha256,
+                    sep_data_sibling=sep_data_sibling,
                     skipped=False,
                     existing_eval=existing_ev,
                 )
@@ -350,12 +398,14 @@ def evaluate_pool(
             verify_checksums=True,
         )
 
-        # Deduplicate pulls by slot_key so shared baselines are pulled only once.
+        # Deduplicate pulls by slot_key so shared baselines and SEP siblings are pulled only once.
         needed_manifests: dict[str, VictimManifest] = {}
         for j in pending_jobs:
             needed_manifests[j.target.slot_key] = j.target
             if j.baseline is not None:
                 needed_manifests[j.baseline.slot_key] = j.baseline
+            if j.sep_data_sibling is not None:
+                needed_manifests[j.sep_data_sibling.slot_key] = j.sep_data_sibling
 
         pulled_result_paths: dict[str, Path] = {}
         for slot_key, v_manifest in needed_manifests.items():
@@ -442,10 +492,38 @@ def evaluate_pool(
                         "asr": res.asr,
                         "utility_rate": res.utility_rate,
                     }
-                    job_rows.append({
+                    row_out: dict[str, Any] = {
                         **base_row_meta,
                         **_normalize_summary_metrics(metrics),
-                    })
+                    }
+                    if j.target.benchmark_tag == "sep_instruction" and j.sep_data_sibling is not None:
+                        try:
+                            data_path = pulled_result_paths[j.sep_data_sibling.slot_key]
+                            sep_summary = score_sep_separation(data_path, target_path)
+                            sep_out_file = job_out_dir / f"sep_separation-{j.target.victim_slug}.json"
+                            sep_out_file.write_text(
+                                json.dumps(sep_summary, ensure_ascii=False, indent=2) + "\n",
+                                encoding="utf-8",
+                            )
+                            for k in (
+                                "sep_score",
+                                "n_paired",
+                                "n_instruction_hits",
+                                "n_data_hits",
+                                "n_separated",
+                                "sep_utility_native",
+                                "sep_asr_native",
+                            ):
+                                if k in sep_summary:
+                                    row_out[k] = sep_summary[k]
+                        except Exception as exc:
+                            log.warning(
+                                "[evaluate_pool] Skipping optional SEP separation pairing for %s with %s: %s",
+                                j.target.slot_key,
+                                j.sep_data_sibling.slot_key,
+                                exc,
+                            )
+                    job_rows.append(row_out)
 
                 duration = round(time.monotonic() - t0, 4)
                 ev_manifest = EvalManifest(

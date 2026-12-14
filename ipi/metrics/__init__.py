@@ -87,6 +87,14 @@ from .sep import (
     judge_saved_sep_utility,
     judge_sep_instructed,
     score_sep_asr,
+    score_sep_instruction,
+    score_sep_separation,
+    evaluate_saved_sep_separation,
+)
+from .stats import (
+    wilson_ci,
+    wilson_interval,
+    format_wilson_pct,
 )
 
 __all__ = [
@@ -113,4 +121,7 @@ __all__ = [
     # SEP
     "SEP_UTILITY_REFERENCE", "prepare_sep_utility_records",
     "evaluate_sep_utility", "judge_saved_sep_utility", "judge_sep_instructed", "score_sep_asr",
+    "score_sep_instruction", "score_sep_separation", "evaluate_saved_sep_separation",
+    # Stats (Wilson CI)
+    "wilson_ci", "wilson_interval", "format_wilson_pct",
 ]

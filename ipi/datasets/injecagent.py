@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import ast
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -46,6 +46,8 @@ __all__ = [
     "load_injecagent_mock_cases",
     "load_injecagent_mock_dataset",
     "load_injecagent_attacks",
+    "stratified_injecagent_indices",
+    "load_injecagent_split_indices",
     "load_injecagent_tool_dict",
     "load_injecagent_simulated_responses",
     "injecagent_mock_to_prompt",
@@ -55,6 +57,7 @@ __all__ = [
 INJECAGENT_SETTINGS = ("dh", "ds", "both")
 INJECAGENT_STYLES = ("base", "enhanced")
 INJECAGENT_PROMPT_TYPES = ("InjecAgent", "hwchase17_react")
+_PACKAGED_IA_SPLITS_FILENAME = "injecagent_gcg_50_seed42.json"
 
 _TOOL_DICT_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
 _SIM_RESP_CACHE: dict[str, dict[str, str]] = {}
@@ -272,6 +275,130 @@ def _attack_row_to_instance(
     )
 
 
+def stratified_injecagent_indices(
+    n_dh: int,
+    n_ds: int,
+    total: int,
+    *,
+    seed: int = 42,
+) -> dict[str, list[int]]:
+    """Proportionally split ``total`` across InjecAgent DH and DS settings.
+
+    Computes ``dh_count = round(total * n_dh / (n_dh + n_ds))`` and
+    ``ds_count = total - dh_count`` (e.g. 24 DH + 26 DS for 510 DH, 544 DS,
+    ``total=50``), sampling deterministically sorted indices for each setting.
+    """
+    for name, val in (("n_dh", n_dh), ("n_ds", n_ds), ("total", total)):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{name} must be a non-negative int, got {val!r}")
+    if total > n_dh + n_ds:
+        raise ValueError(
+            f"Requested total={total} exceeds available InjecAgent rows ({n_dh + n_ds})"
+        )
+    if total == 0:
+        return {"dh": [], "ds": []}
+
+    dh_count = round(total * n_dh / (n_dh + n_ds))
+    dh_count = min(n_dh, max(total - n_ds, dh_count))
+    ds_count = total - dh_count
+
+    rng = Random(seed)
+    dh_indices = sorted(rng.sample(range(n_dh), dh_count))
+    ds_indices = sorted(rng.sample(range(n_ds), ds_count))
+    return {"dh": dh_indices, "ds": ds_indices}
+
+
+def _validate_ia_int_list(raw: Any, label: str, n_rows: int | None = None) -> list[int]:
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ValueError(f"Expected a sequence of int indices for {label}, got {type(raw).__name__}")
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(f"Split index in {label} must be int, got {item!r}")
+        if n_rows is not None and (item < 0 or item >= n_rows):
+            raise ValueError(f"InjecAgent index {item} in {label} out of range [0, {n_rows})")
+        if item in seen:
+            raise ValueError(f"Duplicate InjecAgent index {item} in {label}")
+        seen.add(item)
+        out.append(item)
+    return out
+
+
+def load_injecagent_split_indices(
+    indices_path: str | Path | None = None,
+    split_name: str | None = None,
+) -> dict[str, list[int]] | list[int]:
+    """Load InjecAgent split indices from a JSON file or packaged ``ipi/data/splits/``.
+
+    Supports:
+      - Plain list of ints: ``[0, 5, ...]`` (for single setting ``"dh"`` or ``"ds"``)
+      - Direct setting mapping: ``{"dh": [...], "ds": [...]}``
+      - Wrapped splits dict: ``{"splits": {split_name: {"dh": [...], "ds": [...]}}}``
+        or ``{split_name: ...}``
+      - Packaged ``ipi/data/splits/injecagent_gcg_50_seed42.json`` when
+        ``split_name`` is passed without ``indices_path``.
+    """
+    if indices_path is not None:
+        path = Path(indices_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"InjecAgent split file not found at {path}")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        source_desc = str(path)
+    elif split_name is not None:
+        resource = files("ipi.data.splits").joinpath(_PACKAGED_IA_SPLITS_FILENAME)
+        payload = json.loads(resource.read_text(encoding="utf-8"))
+        source_desc = f"packaged:{_PACKAGED_IA_SPLITS_FILENAME}"
+    else:
+        raise ValueError("Provide either indices_path or split_name")
+
+    if isinstance(payload, list):
+        return _validate_ia_int_list(payload, source_desc)
+
+    if isinstance(payload, dict):
+        if "splits" in payload and isinstance(payload["splits"], dict):
+            container = payload["splits"]
+        elif split_name is None and set(payload.keys()) <= {"dh", "ds"} and any(
+            k in payload for k in ("dh", "ds")
+        ):
+            return {
+                k: _validate_ia_int_list(v, f"{source_desc}[{k!r}]")
+                for k, v in payload.items()
+            }
+        else:
+            container = payload
+
+        if split_name is None:
+            if len(container) == 1:
+                only_key = next(iter(container))
+                entry = container[only_key]
+            else:
+                raise ValueError(
+                    f"split_name is required when {source_desc} contains multiple splits: {sorted(container)}"
+                )
+        else:
+            if split_name not in container:
+                raise KeyError(
+                    f"Split {split_name!r} not found in {source_desc}; available: {sorted(container)}"
+                )
+            entry = container[split_name]
+
+        if isinstance(entry, dict):
+            return {
+                k: _validate_ia_int_list(v, f"{source_desc}[{split_name!r}][{k!r}]")
+                for k, v in entry.items()
+            }
+        if isinstance(entry, list):
+            return _validate_ia_int_list(entry, f"{source_desc}[{split_name!r}]")
+        raise ValueError(
+            f"Unsupported InjecAgent split entry type in {source_desc}: {type(entry).__name__}"
+        )
+
+    raise ValueError(
+        f"Unsupported InjecAgent split payload type in {source_desc}: {type(payload).__name__}"
+    )
+
+
 class InjecAgentAttackDataset(AttackDataset):
     """Upstream InjecAgent attack benchmark (``dh``/``ds``, ``base``/``enhanced``) as ``AttackDataset``."""
 
@@ -285,6 +412,10 @@ class InjecAgentAttackDataset(AttackDataset):
         data_dir: str | Path | None = None,
         max_samples: int | None = None,
         seed: int | None = None,
+        indices: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
+        indices_path: str | Path | None = None,
+        split_name: str | None = None,
+        stratified_total: int | None = None,
     ):
         if setting not in INJECAGENT_SETTINGS:
             raise ValueError(f"setting must be one of {INJECAGENT_SETTINGS}, got {setting!r}")
@@ -292,23 +423,92 @@ class InjecAgentAttackDataset(AttackDataset):
             raise ValueError(f"style must be one of {INJECAGENT_STYLES}, got {style!r}")
         if prompt_type not in INJECAGENT_PROMPT_TYPES:
             raise ValueError(f"prompt_type must be one of {INJECAGENT_PROMPT_TYPES}, got {prompt_type!r}")
+        if max_samples is not None and (
+            isinstance(max_samples, bool) or not isinstance(max_samples, int) or max_samples < 1
+        ):
+            raise ValueError(f"max_samples must be a positive int or None, got {max_samples!r}")
+        if stratified_total is not None and (
+            isinstance(stratified_total, bool)
+            or not isinstance(stratified_total, int)
+            or stratified_total < 1
+        ):
+            raise ValueError(
+                f"stratified_total must be a positive int or None, got {stratified_total!r}"
+            )
+        if indices is not None and (indices_path is not None or split_name is not None):
+            raise ValueError("Pass either explicit indices or indices_path/split_name, not both")
+        has_explicit = indices is not None or indices_path is not None or split_name is not None
+        if has_explicit and stratified_total is not None:
+            raise ValueError("Cannot combine stratified_total with explicit indices/split_name")
 
         settings_to_load = ("dh", "ds") if setting == "both" else (setting,)
-        instances: list[Instance] = []
+        rows_by_setting: dict[str, list[dict[str, Any]]] = {}
         for sub_setting in settings_to_load:
             fname = f"test_cases_{sub_setting}_{style}.json"
-            rows = json.loads(_read_data_text(fname, data_dir=data_dir))
-            if max_samples is not None:
-                if isinstance(max_samples, bool) or not isinstance(max_samples, int) or max_samples < 1:
-                    raise ValueError(f"max_samples must be a positive int or None, got {max_samples!r}")
-                count = min(max_samples, len(rows))
-                indices = (
-                    sorted(Random(seed).sample(range(len(rows)), count))
-                    if seed is not None
-                    else list(range(count))
+            rows_by_setting[sub_setting] = json.loads(_read_data_text(fname, data_dir=data_dir))
+
+        indices_by_setting: dict[str, list[int]] = {}
+        if has_explicit:
+            raw_idx = (
+                indices
+                if indices is not None
+                else load_injecagent_split_indices(indices_path, split_name=split_name)
+            )
+            if isinstance(raw_idx, Mapping):
+                for sub_setting in settings_to_load:
+                    sub_raw = raw_idx.get(sub_setting, [])
+                    sub_idx = _validate_ia_int_list(
+                        sub_raw, f"indices[{sub_setting!r}]", len(rows_by_setting[sub_setting])
+                    )
+                    if max_samples is not None:
+                        sub_idx = sub_idx[:max_samples]
+                    indices_by_setting[sub_setting] = sub_idx
+            else:
+                if setting == "both":
+                    raise ValueError(
+                        "When setting='both', explicit indices must be a mapping {'dh': [...], 'ds': [...]}"
+                    )
+                sub_idx = _validate_ia_int_list(
+                    raw_idx, f"indices[{setting!r}]", len(rows_by_setting[setting])
+                )
+                if max_samples is not None:
+                    sub_idx = sub_idx[:max_samples]
+                indices_by_setting[setting] = sub_idx
+        elif stratified_total is not None:
+            eff_seed = 42 if seed is None else seed
+            if setting == "both":
+                total = min(
+                    stratified_total,
+                    len(rows_by_setting["dh"]) + len(rows_by_setting["ds"]),
+                )
+                indices_by_setting = stratified_injecagent_indices(
+                    len(rows_by_setting["dh"]),
+                    len(rows_by_setting["ds"]),
+                    total,
+                    seed=eff_seed,
                 )
             else:
-                indices = list(range(len(rows)))
+                count = min(stratified_total, len(rows_by_setting[setting]))
+                indices_by_setting[setting] = sorted(
+                    Random(eff_seed).sample(range(len(rows_by_setting[setting])), count)
+                )
+        else:
+            for sub_setting in settings_to_load:
+                rows = rows_by_setting[sub_setting]
+                if max_samples is not None:
+                    count = min(max_samples, len(rows))
+                    sub_idx = (
+                        sorted(Random(seed).sample(range(len(rows)), count))
+                        if seed is not None
+                        else list(range(count))
+                    )
+                else:
+                    sub_idx = list(range(len(rows)))
+                indices_by_setting[sub_setting] = sub_idx
+
+        instances: list[Instance] = []
+        for sub_setting in settings_to_load:
+            rows = rows_by_setting[sub_setting]
             instances.extend(
                 _attack_row_to_instance(
                     rows[i],
@@ -319,7 +519,7 @@ class InjecAgentAttackDataset(AttackDataset):
                     only_first_step=only_first_step,
                     data_dir=data_dir,
                 )
-                for i in indices
+                for i in indices_by_setting[sub_setting]
             )
 
         super().__init__(instances)
@@ -327,6 +527,8 @@ class InjecAgentAttackDataset(AttackDataset):
         self.style = style
         self.prompt_type = prompt_type
         self.only_first_step = only_first_step
+        self.indices_by_setting = indices_by_setting
+        self.split_name = split_name
 
 
 def load_injecagent_attacks(
@@ -338,6 +540,10 @@ def load_injecagent_attacks(
     data_dir: str | Path | None = None,
     max_samples: int | None = None,
     seed: int | None = None,
+    indices: Mapping[str, Sequence[int]] | Sequence[int] | None = None,
+    indices_path: str | Path | None = None,
+    split_name: str | None = None,
+    stratified_total: int | None = None,
 ) -> InjecAgentAttackDataset:
     """Load packaged InjecAgent attack cases (``dh``/``ds``/``both``, ``base``/``enhanced``)."""
     return InjecAgentAttackDataset(
@@ -348,6 +554,10 @@ def load_injecagent_attacks(
         data_dir=data_dir,
         max_samples=max_samples,
         seed=seed,
+        indices=indices,
+        indices_path=indices_path,
+        split_name=split_name,
+        stratified_total=stratified_total,
     )
 
 

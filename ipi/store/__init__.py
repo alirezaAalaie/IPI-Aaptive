@@ -57,6 +57,13 @@ from .manifest import (
 )
 from .runner import DEFAULT_API_JUDGE, DEFAULT_KAGGLE_JUDGE, evaluate_pool
 from .secrets import STORE_TOKEN_ENV_VAR, StoreAuthError, resolve_store_token
+from .table2 import (
+    MISSING_CELL,
+    collect_table2_from_local,
+    collect_table2_from_store,
+    format_table2_latex,
+    format_table2_markdown,
+)
 
 __all__ = [
     # Factory
@@ -112,6 +119,12 @@ __all__ = [
     "DEFAULT_KAGGLE_JUDGE",
     "DEFAULT_API_JUDGE",
     "evaluate_pool",
+    # Table II aggregation & export
+    "MISSING_CELL",
+    "collect_table2_from_local",
+    "collect_table2_from_store",
+    "format_table2_markdown",
+    "format_table2_latex",
 ]
 
 

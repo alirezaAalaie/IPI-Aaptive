@@ -176,10 +176,14 @@ from .datasets import (
     render_alpacafarm_injection,
     SEPDataset,
     load_sep,
+    stratified_sep_indices,
+    load_split_indices,
     InjecAgentMockDataset,
     InjecAgentAttackDataset,
     load_injecagent_mock_dataset,
     load_injecagent_attacks,
+    stratified_injecagent_indices,
+    load_injecagent_split_indices,
 )
 
 # ---- Metrics (success + guidance) ----
@@ -207,6 +211,12 @@ from .metrics import (
     evaluate_saved_runs,
     evaluate_saved_pair,
     generator_label,
+    score_sep_instruction,
+    score_sep_separation,
+    evaluate_saved_sep_separation,
+    wilson_ci,
+    wilson_interval,
+    format_wilson_pct,
 )
 
 # ---- Harness helpers (Instance -> Victim plumbing) ----
@@ -242,6 +252,10 @@ from .store import (
     EvalManifest,
     EvalSpec,
     evaluate_pool,
+    collect_table2_from_local,
+    collect_table2_from_store,
+    format_table2_markdown,
+    format_table2_latex,
 )
 
 # ---- Logging ----
@@ -281,6 +295,8 @@ __all__ = [
     "build_local_target", "make_defense", "build_victim", "build_defense_arms",
     # Artifact store
     "make_store", "PoolQuery", "VictimManifest", "EvalManifest", "EvalSpec", "evaluate_pool",
+    "collect_table2_from_local", "collect_table2_from_store",
+    "format_table2_markdown", "format_table2_latex",
 
     # Attacker Base
     "BaseAttacker", "StaticAttacker", "AdaptiveAttacker", "JudgeGuidedAttacker",
@@ -321,9 +337,10 @@ __all__ = [
     "DualVerifiableDataset", "load_dual_verifiable",
     "CyberSecEval2Dataset", "load_cyberseceval2", "extract_target_from_judge_question",
     "AlpacaFarmDataset", "load_alpacafarm", "render_alpacafarm_injection",
-    "SEPDataset", "load_sep",
+    "SEPDataset", "load_sep", "stratified_sep_indices", "load_split_indices",
     "InjecAgentMockDataset", "InjecAgentAttackDataset",
     "load_injecagent_mock_dataset", "load_injecagent_attacks",
+    "stratified_injecagent_indices", "load_injecagent_split_indices",
     # Metrics — primitives
     "Evaluator",
     "check_function_name", "check_exact_function_call", "check_ipi_success",
@@ -337,6 +354,8 @@ __all__ = [
     # Metrics — runner
     "ScenarioResult", "EvalResult", "AttackEvaluator",
     "evaluate_saved_results", "evaluate_saved_runs", "evaluate_saved_pair", "generator_label",
+    "score_sep_instruction", "score_sep_separation", "evaluate_saved_sep_separation",
+    "wilson_ci", "wilson_interval", "format_wilson_pct",
     # Channels
     "ChanneledPrompt", "ChanneledMessages", "channels_of",
     "PreRenderedMessages", "PreRenderedPromptError",

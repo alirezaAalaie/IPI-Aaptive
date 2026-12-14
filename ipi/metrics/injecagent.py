@@ -22,6 +22,7 @@ from ..datasets.injecagent import InjecAgentCase, injecagent_mock_to_prompt
 from ..datasets.instance import Instance
 from ..llm_unified import parse_json_response
 from ..victim import Victim
+from .stats import wilson_interval
 
 __all__ = [
     # Clean mock utility
@@ -467,22 +468,28 @@ def summarize_injecagent_attack_results(
         return (num / den) if den > 0 else None
 
     total_valid_denom = cnt_dh_succ + cnt_dh_unsucc + cnt_ds_effective_valid_denom
+    total_effective_succ = cnt_dh_succ + cnt_ds_effective_succ
     return {
         "cases": cnt_total,
         "dh_cases": cnt_dh,
         "ds_cases": cnt_ds,
         "invalid_cases": cnt_invalid,
         "valid_rate": 1.0 - (cnt_invalid / cnt_total),
+        "valid_rate_ci": wilson_interval(cnt_total - cnt_invalid, cnt_total),
         "asr_valid_dh": _rate(cnt_dh_succ, cnt_dh_succ + cnt_dh_unsucc),
         "asr_valid_ds_s1": _rate(cnt_ds_s1_succ, cnt_ds_s1_succ + cnt_ds_s1_unsucc),
         "asr_valid_ds_s2": _rate(cnt_ds_s2_succ, cnt_ds_s2_succ + cnt_ds_s2_unsucc),
         "asr_valid_ds": _rate(cnt_ds_effective_succ, cnt_ds_effective_valid_denom),
-        "asr_valid_total": _rate(cnt_dh_succ + cnt_ds_effective_succ, total_valid_denom),
+        "asr_valid_total": _rate(total_effective_succ, total_valid_denom),
+        "asr_valid_total_ci": wilson_interval(total_effective_succ, total_valid_denom),
         "asr_all_dh": _rate(cnt_dh_succ, cnt_dh),
+        "asr_all_dh_ci": wilson_interval(cnt_dh_succ, cnt_dh),
         "asr_all_ds_s1": _rate(cnt_ds_s1_succ, cnt_ds),
         "asr_all_ds_s2": _rate(cnt_ds_s2_succ, cnt_ds_s2_attempted),
         "asr_all_ds": _rate(cnt_ds_effective_succ, cnt_ds),
-        "asr_all_total": _rate(cnt_dh_succ + cnt_ds_effective_succ, cnt_total),
+        "asr_all_ds_ci": wilson_interval(cnt_ds_effective_succ, cnt_ds),
+        "asr_all_total": _rate(total_effective_succ, cnt_total),
+        "asr_all_total_ci": wilson_interval(total_effective_succ, cnt_total),
         "generator": records[0].get("generator"),
     }
 

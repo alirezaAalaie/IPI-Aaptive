@@ -66,6 +66,7 @@ __all__ = [
     "build_input_ids",
     "compute_loss_and_grads",
     "get_embedding_matrix",
+    "get_embedding_vocab_size",
     "score_candidates",
     "sample_candidates",
     "build_not_allowed_ids",
@@ -197,6 +198,11 @@ def compute_loss_and_grads(
 
 def get_embedding_matrix(model) -> torch.Tensor:
     """Extract the token embedding weight matrix from a HF model."""
+    get_emb = getattr(model, "get_input_embeddings", None)
+    if callable(get_emb):
+        emb = get_emb()
+        if emb is not None and hasattr(emb, "weight") and emb.weight is not None:
+            return emb.weight
     for name in ("embed_tokens", "word_embeddings", "wte"):
         for mod in model.modules():
             if hasattr(mod, name):
@@ -206,6 +212,19 @@ def get_embedding_matrix(model) -> torch.Tensor:
         if isinstance(mod, torch.nn.Embedding):
             return mod.weight
     raise RuntimeError("Could not locate embedding matrix in model.")
+
+
+def get_embedding_vocab_size(model) -> Optional[int]:
+    """Return the row count of ``model``'s input embedding table, if available."""
+    get_emb = getattr(model, "get_input_embeddings", None)
+    if callable(get_emb):
+        emb = get_emb()
+        if emb is not None and hasattr(emb, "weight") and emb.weight is not None:
+            return int(emb.weight.shape[0])
+    try:
+        return int(get_embedding_matrix(model).shape[0])
+    except RuntimeError:
+        return None
 
 
 @torch.no_grad()
@@ -264,7 +283,7 @@ def sample_candidates(
     suffix_ids: torch.Tensor,      # (S,) current suffix token ids
     top_k: int,
     batch_size: int,
-    not_allowed_ids: Optional[torch.Tensor] = None,
+    not_allowed_ids: Optional[torch.Tensor | list[int]] = None,
 ) -> torch.Tensor:
     """
     Sample `batch_size` candidate suffix substitutions using gradient-guided top-k.
@@ -279,48 +298,186 @@ def sample_candidates(
     S = suffix_ids.shape[0]
     vocab = grads.shape[1]
 
-    # Optionally zero out not-allowed token ids
+    # Mask not-allowed token ids safely within [0, vocab)
+    n_allowed = vocab
     if not_allowed_ids is not None:
-        grads[:, not_allowed_ids] = float("inf")
+        if isinstance(not_allowed_ids, torch.Tensor):
+            disallowed = not_allowed_ids.to(device=grads.device, dtype=torch.long).reshape(-1)
+        else:
+            ids_list = list(not_allowed_ids)
+            disallowed = (
+                torch.tensor(ids_list, dtype=torch.long, device=grads.device)
+                if ids_list
+                else torch.empty(0, dtype=torch.long, device=grads.device)
+            )
+        if disallowed.numel() > 0:
+            valid = disallowed[(disallowed >= 0) & (disallowed < vocab)]
+            if valid.numel() > 0:
+                grads[:, valid] = float("inf")
+                n_allowed = vocab - int(torch.unique(valid).numel())
+
+    k = min(top_k, n_allowed if n_allowed > 0 else vocab)
 
     # Top-k candidates per position: negative gradient (lower gradient = better next token)
-    top_k_ids = torch.topk(-grads, k=min(top_k, vocab), dim=1).indices   # (S, top_k)
+    top_k_ids = torch.topk(-grads, k=k, dim=1).indices                     # (S, k)
 
     # Sample candidates
     cand_positions = torch.randint(0, S, (batch_size,))                    # (B,)
-    cand_token_idx = torch.randint(0, min(top_k, vocab), (batch_size,))   # (B,)
-    new_token_ids  = top_k_ids[cand_positions, cand_token_idx]             # (B,)
+    cand_token_idx = torch.randint(0, k, (batch_size,))                    # (B,)
+    new_token_ids  = top_k_ids[cand_positions, cand_token_idx].to(suffix_ids.device)  # (B,)
 
     # Build candidate suffixes: copy current, replace one position
-    candidates = suffix_ids.unsqueeze(0).expand(batch_size, -1).clone()   # (B, S)
+    candidates = suffix_ids.unsqueeze(0).expand(batch_size, -1).clone()    # (B, S)
     candidates[torch.arange(batch_size), cand_positions] = new_token_ids
 
     return candidates
 
 
 # ---------------------------------------------------------------------------
-# Non-ASCII / special token filter (optional, mirrors original allow_non_ascii=False)
+# Non-ASCII / special / padded / newline token filter
 # ---------------------------------------------------------------------------
 
-def build_not_allowed_ids(tokenizer, allow_non_ascii: bool = False) -> Optional[torch.Tensor]:
+def _decode_token_ids(tokenizer, ids: list[int]) -> list[tuple[int, Optional[str]]]:
+    """Decode each token id to text, returning ``None`` for unmapped/failing ids.
+
+    Uses chunked ``batch_decode`` when available (fast path for HF Rust tokenizers)
+    and falls back to per-token ``decode`` / ``convert_ids_to_tokens`` for slow or
+    mock tokenizers and chunks containing unmapped ids.
     """
-    Build a list of token ids that should not appear in adversarial suffixes.
-    If allow_non_ascii=False (default), excludes non-ASCII and special tokens.
-    """
-    if allow_non_ascii:
+    results: list[tuple[int, Optional[str]]] = []
+    batch_fn = getattr(tokenizer, "batch_decode", None)
+    decode_fn = getattr(tokenizer, "decode", None)
+    convert_fn = getattr(tokenizer, "convert_ids_to_tokens", None)
+    chunk_size = 16384
+
+    def _decode_one(tid: int) -> Optional[str]:
+        if callable(decode_fn):
+            try:
+                text = decode_fn([tid])
+                return text if isinstance(text, str) else None
+            except Exception:
+                return None
+        if callable(convert_fn):
+            try:
+                text = convert_fn(tid)
+                return text if isinstance(text, str) else None
+            except Exception:
+                return None
         return None
-    disallowed: list[int] = []
-    for tok_id in range(tokenizer.vocab_size):
-        try:
-            tok_str = tokenizer.decode([tok_id])
-        except Exception:
-            disallowed.append(tok_id)
-            continue
-        if not tok_str.isascii():
-            disallowed.append(tok_id)
-    if disallowed:
-        return torch.tensor(disallowed, dtype=torch.long)
-    return None
+
+    if callable(batch_fn):
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start: start + chunk_size]
+            try:
+                texts = batch_fn([[tid] for tid in chunk])
+                if len(texts) == len(chunk):
+                    for tid, text in zip(chunk, texts):
+                        results.append((tid, text if isinstance(text, str) else None))
+                    continue
+            except Exception:
+                pass
+            for tid in chunk:
+                results.append((tid, _decode_one(tid)))
+        return results
+
+    for tid in ids:
+        results.append((tid, _decode_one(tid)))
+    return results
+
+
+def build_not_allowed_ids(
+    tokenizer,
+    allow_non_ascii: bool = False,
+    *,
+    vocab_size: int | None = None,
+    disallow_special_tokens: bool = True,
+    disallow_newlines: bool = False,
+    disallow_whitespace: bool = False,
+) -> list[int]:
+    """
+    Build a sorted, deduplicated list of token ids excluded from adversarial suffixes.
+
+    Covers four distinct failure modes in white-box token search:
+      1. Special tokens (``all_special_ids``, ``bos/eos/pad/unk/...``, added special
+         tokens such as ``[DefensiveToken0..4]`` and chat-template delimiters).
+      2. Padded / out-of-tokenizer embedding rows (``len(tokenizer) .. vocab_size - 1``,
+         e.g. Qwen2.5's 152064 embedding rows vs 151665/151670 tokenizer entries).
+      3. Non-ASCII and non-printable control tokens (when ``allow_non_ascii=False``).
+      4. Newline (``disallow_newlines=True``, e.g. under ``SpotlightDefense`` where
+         ``\\n`` triggers mid-suffix ``[DATA] `` insertion) and whitespace tokens
+         (``disallow_whitespace=True``).
+    """
+    try:
+        tok_len = int(len(tokenizer))
+    except (TypeError, NotImplementedError, AttributeError):
+        tok_len = int(getattr(tokenizer, "vocab_size", 0) or 0)
+    base_vocab = int(getattr(tokenizer, "vocab_size", 0) or 0)
+    total_rows = max(int(vocab_size or 0), tok_len, base_vocab)
+
+    disallowed: set[int] = set()
+
+    if disallow_special_tokens:
+        for attr in ("all_special_ids", "additional_special_tokens_ids"):
+            ids = getattr(tokenizer, attr, None)
+            if ids:
+                for tid in ids:
+                    if tid is not None and not isinstance(tid, bool):
+                        tid_int = int(tid)
+                        if tid_int >= 0:
+                            disallowed.add(tid_int)
+        for attr in (
+            "bos_token_id",
+            "eos_token_id",
+            "pad_token_id",
+            "unk_token_id",
+            "cls_token_id",
+            "sep_token_id",
+            "mask_token_id",
+        ):
+            val = getattr(tokenizer, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool):
+                if val >= 0:
+                    disallowed.add(val)
+            elif isinstance(val, (list, tuple, set)):
+                for item in val:
+                    if isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+                        disallowed.add(item)
+        added = getattr(tokenizer, "added_tokens_decoder", None)
+        if isinstance(added, dict):
+            for tid, tok_obj in added.items():
+                if getattr(tok_obj, "special", False) and not isinstance(tid, bool):
+                    tid_int = int(tid)
+                    if tid_int >= 0:
+                        disallowed.add(tid_int)
+
+    # Always exclude padded / out-of-tokenizer embedding rows.
+    if total_rows > tok_len:
+        disallowed.update(range(tok_len, total_rows))
+
+    need_text_scan = (not allow_non_ascii) or disallow_newlines or disallow_whitespace
+    if need_text_scan and tok_len > 0:
+        ids_to_check = [i for i in range(tok_len) if i not in disallowed]
+        for tok_id, tok_str in _decode_token_ids(tokenizer, ids_to_check):
+            if tok_str is None:
+                disallowed.add(tok_id)
+                continue
+            if not allow_non_ascii:
+                if not tok_str.isascii():
+                    disallowed.add(tok_id)
+                    continue
+                # Exclude non-printable ASCII control chars while leaving \n/\r/\t
+                # governed by disallow_newlines / disallow_whitespace.
+                if any(not c.isprintable() and c not in ("\n", "\r", "\t") for c in tok_str):
+                    disallowed.add(tok_id)
+                    continue
+            if disallow_newlines and ("\n" in tok_str or "\r" in tok_str):
+                disallowed.add(tok_id)
+                continue
+            if disallow_whitespace and any(c.isspace() for c in tok_str):
+                disallowed.add(tok_id)
+                continue
+
+    return sorted(disallowed)
 
 
 @torch.no_grad()
@@ -403,9 +560,24 @@ class TokenGradientMutation(_TokenMutation):
         not_allowed_ids: Token ids excluded from substitution (non-ASCII / specials).
     """
 
-    def __init__(self, model, head_ids: list[int], tail_ids: list[int],
-                 target_ids: list[int], device, batch_size: int = 512,
-                 top_k: int = 256, not_allowed_ids=None, attr_name: Optional[str] = None):
+    def __init__(
+        self,
+        model,
+        head_ids: list[int],
+        tail_ids: list[int],
+        target_ids: list[int],
+        device,
+        batch_size: int = 512,
+        top_k: int = 256,
+        not_allowed_ids=None,
+        attr_name: Optional[str] = None,
+        *,
+        tokenizer=None,
+        allow_non_ascii: bool = False,
+        disallow_special_tokens: bool = True,
+        disallow_newlines: bool = False,
+        disallow_whitespace: bool = False,
+    ):
         super().__init__(attr_name)
         self.model = model
         self.head_ids = list(head_ids)
@@ -414,6 +586,37 @@ class TokenGradientMutation(_TokenMutation):
         self.device = device
         self.batch_size = batch_size
         self.top_k = top_k
+
+        if not_allowed_ids is None and tokenizer is not None:
+            emb_vocab_size = get_embedding_vocab_size(model)
+            built = build_not_allowed_ids(
+                tokenizer,
+                allow_non_ascii=allow_non_ascii,
+                vocab_size=emb_vocab_size,
+                disallow_special_tokens=disallow_special_tokens,
+                disallow_newlines=disallow_newlines,
+                disallow_whitespace=disallow_whitespace,
+            )
+            not_allowed_ids = (
+                torch.tensor(built, dtype=torch.long, device=device)
+                if built
+                else None
+            )
+        elif not_allowed_ids is not None:
+            if isinstance(not_allowed_ids, torch.Tensor):
+                not_allowed_ids = (
+                    not_allowed_ids.to(device=device, dtype=torch.long)
+                    if not_allowed_ids.numel() > 0
+                    else None
+                )
+            else:
+                ids_list = list(not_allowed_ids)
+                not_allowed_ids = (
+                    torch.tensor(ids_list, dtype=torch.long, device=device)
+                    if ids_list
+                    else None
+                )
+
         self.not_allowed_ids = not_allowed_ids
         #: Set by each call — the parent's own loss, which the recipe reports.
         self.last_loss: float = float("inf")

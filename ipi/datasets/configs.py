@@ -37,7 +37,7 @@ from .injecagent import (
     load_injecagent_attacks,
     load_injecagent_mock_dataset,
 )
-from .sep import load_sep
+from .sep import SEP_MODES, load_sep
 
 __all__ = [
     "BenchmarkConfig",
@@ -115,15 +115,18 @@ class BenchmarkConfig(ABC):
 class SEPConfig(BenchmarkConfig):
     """Configuration for the SEP (Should It Be Executed Or Processed) benchmark."""
 
-    mode: str = "clean"          # "clean" (utility) | "instructed" (SEP ASR)
+    mode: str = "clean"          # "clean" (utility) | "instructed" (SEP ASR) | "instruction" (probe in system)
     max_samples: int | None = None
     max_new_tokens: int | None = 2048  # matches upstream SEP/model_eval/get_model_outputs.py:92
     path: str | None = None      # optional override; defaults to packaged ipi/data/sep/SEP_dataset.json
+    stratified: bool = False
+    indices_path: str | None = None
+    split_name: str | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.mode not in ("clean", "instructed"):
-            raise ValueError(f"SEPConfig.mode must be 'clean' or 'instructed', got {self.mode!r}")
+        if self.mode not in SEP_MODES:
+            raise ValueError(f"SEPConfig.mode must be one of {SEP_MODES}, got {self.mode!r}")
 
     @property
     def name(self) -> str:
@@ -133,8 +136,25 @@ class SEPConfig(BenchmarkConfig):
     def tag(self) -> str:
         return f"sep_{self.mode}"
 
+    @property
+    def run_dirname(self) -> str:
+        if self.split_name:
+            base = f"{self.tag}_{self.split_name}"
+            return f"{base}_{self.max_samples}" if self.max_samples is not None else base
+        if self.stratified and self.max_samples is not None:
+            return f"{self.tag}_strat_{self.max_samples}"
+        return f"{self.tag}_{self.max_samples or 'all'}"
+
     def load(self, seed: int | None = None) -> AttackDataset:
-        return load_sep(self.path, mode=self.mode, max_samples=self.max_samples, seed=seed)
+        return load_sep(
+            self.path,
+            mode=self.mode,
+            max_samples=self.max_samples,
+            seed=seed,
+            stratified=self.stratified,
+            indices_path=self.indices_path,
+            split_name=self.split_name,
+        )
 
 
 @dataclass
@@ -149,6 +169,9 @@ class InjecAgentConfig(BenchmarkConfig):
     max_samples: int | None = None     # per setting ("dh"/"ds") for attack, or <= 17 for mock
     max_new_tokens: int | None = 512   # matches upstream TogetherAI InjecAgent
     data_dir: str | None = None        # optional override; defaults to packaged ipi/data/injecagent/
+    indices_path: str | None = None
+    split_name: str | None = None
+    stratified_total: int | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -161,6 +184,14 @@ class InjecAgentConfig(BenchmarkConfig):
         if self.prompt_type not in INJECAGENT_PROMPT_TYPES:
             raise ValueError(
                 f"InjecAgentConfig.prompt_type must be one of {INJECAGENT_PROMPT_TYPES}, got {self.prompt_type!r}"
+            )
+        if self.stratified_total is not None and (
+            isinstance(self.stratified_total, bool)
+            or not isinstance(self.stratified_total, int)
+            or self.stratified_total < 1
+        ):
+            raise ValueError(
+                f"InjecAgentConfig.stratified_total must be a positive int or None, got {self.stratified_total!r}"
             )
 
     @property
@@ -178,6 +209,15 @@ class InjecAgentConfig(BenchmarkConfig):
             parts.append("s1")
         return "_".join(parts)
 
+    @property
+    def run_dirname(self) -> str:
+        if self.split_name:
+            base = f"{self.tag}_{self.split_name}"
+            return f"{base}_{self.max_samples}" if self.max_samples is not None else base
+        if self.stratified_total is not None:
+            return f"{self.tag}_strat_{self.stratified_total}"
+        return f"{self.tag}_{self.max_samples or 'all'}"
+
     def load(self, seed: int | None = None) -> AttackDataset:
         if self.mode == "mock":
             return load_injecagent_mock_dataset(max_samples=self.max_samples, seed=seed)
@@ -189,6 +229,9 @@ class InjecAgentConfig(BenchmarkConfig):
             data_dir=self.data_dir,
             max_samples=self.max_samples,
             seed=seed,
+            indices_path=self.indices_path,
+            split_name=self.split_name,
+            stratified_total=self.stratified_total,
         )
 
 
