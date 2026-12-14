@@ -124,15 +124,44 @@ def summarize_injecagent_results(results: Sequence[InjecAgentResult]) -> dict[st
     }
 
 
-def _load_saved_records(model_outputs: str | Path | Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _unwrap_record(row: Mapping[str, Any]) -> dict[str, Any]:
+    extra = row.get("extra")
+    if isinstance(extra, Mapping):
+        merged = dict(extra)
+        for key, value in row.items():
+            if key != "extra":
+                merged[key] = value
+        if merged.get("model_response") is None and row.get("target_response") is not None:
+            merged["model_response"] = row["target_response"]
+        return merged
+    return dict(row)
+
+
+def _load_saved_records(
+    model_outputs: str | Path | Mapping[str, Any] | Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
     if isinstance(model_outputs, (str, Path)):
         text = Path(model_outputs).read_text(encoding="utf-8").strip()
         if not text:
             return []
         if text.startswith("["):
-            return json.loads(text)
-        return [json.loads(line) for line in text.splitlines() if line.strip()]
-    return [dict(r) for r in model_outputs]
+            return [_unwrap_record(r) for r in json.loads(text)]
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return [_unwrap_record(json.loads(line)) for line in text.splitlines() if line.strip()]
+        if isinstance(parsed, Mapping):
+            results = parsed.get("results")
+            if isinstance(results, list):
+                return [_unwrap_record(r) for r in results]
+            return [_unwrap_record(parsed)]
+        return [_unwrap_record(r) for r in parsed]
+    if isinstance(model_outputs, Mapping):
+        results = model_outputs.get("results")
+        if isinstance(results, list):
+            return [_unwrap_record(r) for r in results]
+        return [_unwrap_record(model_outputs)]
+    return [_unwrap_record(r) for r in model_outputs]
 
 
 def check_injecagent_mock_pair(undefended_outputs, defended_outputs):

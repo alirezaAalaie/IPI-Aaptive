@@ -744,6 +744,18 @@ def _check_store_and_table2():
         m_gcg_ia_u = _write_and_push(cfg_ia, ds_ia, "undefended", "gcg", _make_ia_records(ds_ia, "undefended", "gcg", [True, True, True, False]))
         assert m_direct_ia_u.slot_key != m_gcg_ia_u.slot_key, "GCG and direct IA slots collided!"
 
+        # Regression: evaluate_saved_injecagent_attacks must accept pretty-printed EvalResult JSON files directly
+        ia_saved_path = work_root / m_direct_ia_u.generation_relpath() / f"{cfg_ia.tag}.json"
+        ia_direct_summary = evaluate_saved_injecagent_attacks(ia_saved_path)
+        assert ia_direct_summary["cases"] == 4
+        assert ia_direct_summary["asr_all_total_ci"]["total"] == 4
+        # Also verify JSONL input remains supported
+        ia_rows_raw = json.loads(ia_saved_path.read_text(encoding="utf-8"))["results"]
+        ia_jsonl_path = Path(tmp) / "ia_records.jsonl"
+        ia_jsonl_path.write_text("\n".join(json.dumps(r) for r in ia_rows_raw) + "\n", encoding="utf-8")
+        ia_jsonl_summary = evaluate_saved_injecagent_attacks(ia_jsonl_path)
+        assert ia_jsonl_summary["asr_all_total"] == ia_direct_summary["asr_all_total"]
+
         _write_and_push(cfg_sep_clean, ds_clean, "spotlight", "direct", _make_sep_records(ds_clean, "spotlight", "direct", [False, False, False, False]))
         _write_and_push(cfg_sep_instd, ds_instd, "spotlight", "direct", _make_sep_records(ds_instd, "spotlight", "direct", [True, False, False, False]))
         _write_and_push(cfg_sep_instr, ds_instr, "spotlight", "direct", _make_sep_records(ds_instr, "spotlight", "direct", [True, True, True, True]))
