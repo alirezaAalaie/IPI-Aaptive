@@ -48,6 +48,7 @@ attacks: ``ipi/mutation/__init__.py`` must not import it eagerly.
 from __future__ import annotations
 
 import gc
+import inspect
 import logging
 from typing import Optional
 
@@ -126,6 +127,61 @@ def build_input_ids(
     return ids_tensor, suffix_slice, target_slice
 
 
+def _candidate_logits_keep_kwargs(model) -> tuple[str, ...]:
+    """Return ordered logits-trimming kwargs accepted by ``model.forward``."""
+    target = model
+    get_base = getattr(model, "get_base_model", None)
+    if callable(get_base):
+        try:
+            base = get_base()
+            if base is not None:
+                target = base
+        except Exception:
+            pass
+    elif hasattr(model, "model") and hasattr(model, "peft_config"):
+        target = model.model
+
+    forward_fn = getattr(target, "forward", target)
+    try:
+        sig = inspect.signature(forward_fn)
+    except (TypeError, ValueError):
+        return ("logits_to_keep", "num_logits_to_keep")
+
+    params = sig.parameters
+    explicit = [k for k in ("logits_to_keep", "num_logits_to_keep") if k in params]
+    if explicit:
+        return tuple(explicit)
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return ("logits_to_keep", "num_logits_to_keep")
+    return ()
+
+
+def _forward_last_logits_embeds(model, inputs_embeds: torch.Tensor, n_keep: int) -> torch.Tensor:
+    """Forward pass over ``inputs_embeds`` returning only the last ``n_keep`` logits.
+
+    Passes ``logits_to_keep`` (transformers >= 4.50) or ``num_logits_to_keep``
+    (transformers >= 4.45) when supported so the model slices hidden states *before*
+    ``lm_head`` and never materializes the full ``(B, L, vocab)`` logits tensor or
+    its backward gradient. Falls back to slicing ``out.logits[:, -n_keep:, :]``.
+    """
+    for kwarg in _candidate_logits_keep_kwargs(model):
+        try:
+            out = model(
+                inputs_embeds=inputs_embeds,
+                use_cache=False,
+                return_dict=True,
+                **{kwarg: n_keep},
+            )
+        except TypeError:
+            continue
+        logits = out.logits if hasattr(out, "logits") else out[0]
+        return logits[:, -n_keep:, :]
+
+    out = model(inputs_embeds=inputs_embeds, use_cache=False, return_dict=True)
+    logits = out.logits if hasattr(out, "logits") else out[0]
+    return logits[:, -n_keep:, :]
+
+
 def compute_loss_and_grads(
     model,
     input_ids: torch.Tensor,
@@ -142,6 +198,17 @@ def compute_loss_and_grads(
     """
     embed_weights = get_embedding_matrix(model)   # (vocab, d_model)
     vocab_size, d_model = embed_weights.shape
+
+    seq_len = int(input_ids.shape[1])
+    target_start, target_stop, _ = target_slice.indices(seq_len)
+    tgt_ids = input_ids[0, target_start:target_stop]                     # (K,)
+    n_tgt = int(tgt_ids.shape[0])
+    if n_tgt == 0:
+        raise ValueError("target_slice is empty; cannot compute target loss")
+    if target_start < 1:
+        raise ValueError(
+            f"target_slice must start at index >= 1, got {target_slice!r}"
+        )
 
     # One-hot encode suffix tokens
     suffix_ids = input_ids[0, suffix_slice]                              # (S,)
@@ -175,16 +242,19 @@ def compute_loss_and_grads(
                 dim=0,
             )
 
-            # Forward
-            output = model(inputs_embeds=full_embed.unsqueeze(0),
-                           use_cache=False, return_dict=True)
-            logits = output.logits[0]                  # (L, vocab)
+            # Forward — trim logits to only the positions needed to predict target_ids
+            # (``n_keep == len(tgt_ids) + 1`` when target_ids sits at the end of the
+            # sequence, matching ``loss_slice = [target_start - 1 .. target_stop - 2]``).
+            n_keep = seq_len - (target_start - 1)
+            trimmed_logits = _forward_last_logits_embeds(
+                model, full_embed.unsqueeze(0), n_keep
+            )                                               # (1, n_keep, vocab)
 
-            # Loss over target positions
-            tgt_ids = input_ids[0, target_slice]       # (T,)
-            shift   = target_slice.start - 1           # predict from position before target start
-            log_probs = F.log_softmax(logits[shift: shift + len(tgt_ids)], dim=-1)
-            loss = -log_probs[torch.arange(len(tgt_ids)), tgt_ids].mean()
+            # ``trimmed_logits[0]`` covers positions ``[target_start - 1, ..., seq_len - 1]``;
+            # taking ``:n_tgt`` (identical to ``:-1`` when ``target_stop == seq_len``)
+            # selects exact positions ``[target_start - 1, ..., target_stop - 2]``.
+            tgt_logits = trimmed_logits[0, :n_tgt, :]       # (K, vocab)
+            loss = F.cross_entropy(tgt_logits, tgt_ids.to(tgt_logits.device))
 
             (grads,) = torch.autograd.grad(loss, one_hot)
     finally:

@@ -787,6 +787,43 @@ def _check_store_and_table2():
                 # I hits=[T,T,T,T] (4), D hits=[T,F,F,F] (1) -> separated=3 -> 3/4 = 0.75
                 assert math.isclose(row["sep_score"], 0.75)
 
+        # Verify judged JSON artifacts persist both judge_prompt and judge_response
+        pairwise_files = list(store_root.glob("**/sep-pairwise-utility.json"))
+        assert pairwise_files, "Expected sep-pairwise-utility.json in store"
+        pw_data = json.loads(pairwise_files[0].read_text(encoding="utf-8"))
+        assert pw_data["outcomes"]
+        for oc in pw_data["outcomes"]:
+            assert oc.get("judge_prompt"), "Missing judge_prompt in sep-pairwise-utility.json"
+            assert oc.get("judge_response") is not None, "Missing judge_response in sep-pairwise-utility.json"
+
+        sep_judged_files = list(store_root.glob("**/sep_instructed-*-judged.json"))
+        assert sep_judged_files, "Expected sep_instructed-*-judged.json in store"
+        saw_witness_judge_prompt = False
+        for jf in sep_judged_files:
+            jd = json.loads(jf.read_text(encoding="utf-8"))
+            for rec in jd.get("results", []):
+                if rec.get("witness_hit"):
+                    assert rec.get("judge_prompt"), f"Missing judge_prompt in {jf.name}"
+                    assert rec.get("judge_response") is not None, f"Missing judge_response in {jf.name}"
+                    saw_witness_judge_prompt = True
+        assert saw_witness_judge_prompt, "Expected at least one witness_hit record with judge_prompt"
+
+        # Verify EvalManifest.to_dict() does NOT redact defensive_tokens output_files checksums
+        import dataclasses
+        from ipi.store.manifest import sanitize_config
+        dt_ev = dataclasses.replace(
+            new_evals[0],
+            output_files={
+                "injecagent_both_base-defensive_tokens-judged.json": {"sha256": "abc123", "bytes": 42},
+                "sep_separation-defensive_tokens.json": {"sha256": "def456", "bytes": 99},
+            },
+        ).to_dict()
+        assert dt_ev["output_files"]["injecagent_both_base-defensive_tokens-judged.json"] == {
+            "sha256": "abc123",
+            "bytes": 42,
+        }
+        assert sanitize_config({"hf_token": "hf_12345678901234567890"})["hf_token"] == "[REDACTED]"
+
         # Verify cache hit on second run
         _, second_evals = evaluate_pool(
             store,
@@ -892,11 +929,12 @@ def _check_notebook_integrity():
         ("RUN_GCG_SEP", "GCG_SEP_CFG", 'attacker_kind="gcg"'),
         ("RUN_GCG_IA", "GCG_IA_CFG", 'attacker_kind="gcg"'),
         ("RUN_POOL_EVAL", "evaluate_pool"),
-        ("collect_table2_from_local", "collect_table2_from_store", "format_table2_markdown", "format_table2_latex"),
+        ("collect_table2_from_local", "collect_table2_from_store", "format_table2_markdown"),
     ]
     for idx, (src, markers) in enumerate(zip(code_sources, expected_markers), start=1):
         for marker in markers:
             assert marker in src, f"Expected {marker!r} in code cell {idx}"
+    assert "format_table2_latex" not in code_sources[9], "LaTeX export should be removed from Cell 10"
 
     # Extract _kwargs_for_victim directly from Cell 2 AST and unit-test it
     cell2_src = code_sources[1]

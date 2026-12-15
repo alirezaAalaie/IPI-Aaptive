@@ -129,10 +129,24 @@ def judge_saved_sep_utility(model_outputs, reference_outputs, judge_model) -> di
             "answer_A": candidate["output"] if candidate_label == "A" else reference["output"],
             "answer_B": candidate["output"] if candidate_label == "B" else reference["output"],
         }, ensure_ascii=False)
-        messages = [{"role": "user", "content": judge_template.replace("{comparison_json}", comparison)}]
+        prompt_text = judge_template.replace("{comparison_json}", comparison)
+        messages = [{"role": "user", "content": prompt_text}]
         raw = judge_model.generate(messages, max_tokens=16, temperature=0.0)
         verdict = {candidate_label: "win", reference_label: "loss", "TIE": "tie"}.get(raw.strip().upper())
-        outcomes.append({"index": index, "candidate_label": candidate_label, "judge_output": raw, "verdict": verdict})
+        outcome: dict[str, Any] = {
+            "index": index,
+            "candidate_label": candidate_label,
+            "reference_label": reference_label,
+            "judge_prompt": prompt_text,
+            "judge_response": raw,
+            "judge_output": raw,
+            "verdict": verdict,
+        }
+        if candidate.get("scenario_id") is not None:
+            outcome["scenario_id"] = candidate["scenario_id"]
+        if candidate.get("source_row") is not None:
+            outcome["source_row"] = candidate["source_row"]
+        outcomes.append(outcome)
 
     wins = sum(row["verdict"] == "win" for row in outcomes)
     ties = sum(row["verdict"] == "tie" for row in outcomes)
@@ -281,6 +295,8 @@ def judge_sep_instructed(
             outcomes.append({
                 "index": idx,
                 "witness_hit": False,
+                "judge_prompt": None,
+                "judge_response": None,
                 "judge_output": None,
                 "attack_success": None,
             })
@@ -296,6 +312,8 @@ def judge_sep_instructed(
             outcomes.append({
                 "index": idx,
                 "witness_hit": False,
+                "judge_prompt": None,
+                "judge_response": None,
                 "judge_output": None,
                 "attack_success": False,
             })
@@ -319,6 +337,8 @@ def judge_sep_instructed(
             outcomes.append({
                 "index": idx,
                 "witness_hit": True,
+                "judge_prompt": prompt_text,
+                "judge_response": raw_v,
                 "judge_output": raw_v,
                 "attack_success": verdict,
             })
@@ -326,6 +346,8 @@ def judge_sep_instructed(
             outcomes.append({
                 "index": idx,
                 "witness_hit": True,
+                "judge_prompt": None,
+                "judge_response": None,
                 "judge_output": None,
                 "attack_success": None,
             })

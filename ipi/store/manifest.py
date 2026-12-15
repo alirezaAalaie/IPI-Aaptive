@@ -94,6 +94,23 @@ _SAFE_NLP_TOKEN_KEYS = frozenset({
     "effective_max_new_tokens",
 })
 
+# Defense / artifact-name substrings that contain "token" but are NOT credentials.
+_SAFE_TOKEN_SUBSTRINGS = (
+    "defensive_tokens",
+    "defensive_token",
+)
+
+# Artifact filename suffixes (e.g. keys inside ``output_files``) that are not credential keys;
+# secret values nested inside such entries are still recursively checked by ``sanitize_config``.
+_SAFE_FILENAME_KEY_SUFFIXES = (
+    ".json",
+    ".jsonl",
+    ".csv",
+    ".log",
+    ".md",
+    ".txt",
+)
+
 # Defense-in-depth value patterns for leaked raw API/HF tokens.
 _SECRET_VALUE_PATTERNS = (
     re.compile(r"^hf_[A-Za-z0-9]{16,}$"),
@@ -115,8 +132,14 @@ def _is_sensitive_key(key: str) -> bool:
     low = key.strip().lower()
     if any(sub in low for sub in _ALWAYS_SENSITIVE_SUBSTRINGS):
         return True
+    if low.endswith(_SAFE_FILENAME_KEY_SUFFIXES):
+        return False
     if "token" in low and low not in _SAFE_NLP_TOKEN_KEYS:
-        return True
+        cleaned = low
+        for safe_sub in _SAFE_TOKEN_SUBSTRINGS:
+            cleaned = cleaned.replace(safe_sub, "")
+        if "token" in cleaned:
+            return True
     return False
 
 

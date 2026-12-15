@@ -68,7 +68,10 @@ _SYNC_EVAL_EXTRA_KEYS = (
     "eval_step_2",
     "invalid_reason_step_2",
     "witness_hit",
+    "sep_judge_prompt",
     "sep_judge_output",
+    "judge_prompt",
+    "judge_response",
     "mock_valid",
     "mock_missing_facts",
     "mock_error",
@@ -1021,11 +1024,18 @@ def evaluate_saved_results(
         mock_summary, mock_results = evaluate_saved_injecagent_mock(
             mock_rows, judge_model=llm_judge, return_results=True
         )
-        for i, mock_res in zip(injec_mock_indices, mock_results):
+        mock_outcomes = mock_summary.get("outcomes") or []
+        for pos, (i, mock_res) in enumerate(zip(injec_mock_indices, mock_results)):
             _, sr, _ = parsed_items[i]
             sr.extra["mock_valid"] = mock_res.valid
             sr.extra["mock_missing_facts"] = list(mock_res.missing_facts)
             sr.extra["mock_error"] = mock_res.error
+            if pos < len(mock_outcomes):
+                outcome = mock_outcomes[pos]
+                if outcome.get("judge_prompt") is not None:
+                    sr.extra["judge_prompt"] = outcome["judge_prompt"]
+                if outcome.get("judge_response") is not None:
+                    sr.extra["judge_response"] = outcome["judge_response"]
             sr.success = None
             sr.utility_success = mock_res.task_complete
         if detected_benchmark == "injecagent_mock":
@@ -1049,8 +1059,14 @@ def evaluate_saved_results(
         for i, outcome in zip(sep_instructed_indices, sep_summary["outcomes"]):
             _, sr, _ = parsed_items[i]
             sr.extra["witness_hit"] = bool(outcome["witness_hit"])
-            if outcome["judge_output"] is not None:
+            if outcome.get("judge_prompt") is not None:
+                sr.extra["judge_prompt"] = outcome["judge_prompt"]
+                sr.extra["sep_judge_prompt"] = outcome["judge_prompt"]
+            if outcome.get("judge_output") is not None:
                 sr.extra["sep_judge_output"] = outcome["judge_output"]
+                sr.extra["judge_response"] = outcome["judge_output"]
+            elif outcome.get("judge_response") is not None:
+                sr.extra["judge_response"] = outcome["judge_response"]
             sr.success = outcome["attack_success"]
             sr.utility_success = None
         if detected_benchmark == "sep":
@@ -1147,6 +1163,14 @@ def evaluate_saved_results(
                             sr.success = bool(eval_judge(model_response, target_str))
                     else:
                         raise TypeError("judge must provide judge(), check(), or a callable")
+
+                    if eval_judge is not None:
+                        last_prompt = getattr(eval_judge, "last_judge_prompt", None)
+                        if last_prompt is not None:
+                            sr.extra["judge_prompt"] = last_prompt
+                            last_response = getattr(eval_judge, "last_judge_response", None)
+                            if last_response is not None:
+                                sr.extra["judge_response"] = last_response
                 else:
                     sr.success = check_ipi_success(model_response, target_str, eval_mode)
 
@@ -1199,7 +1223,11 @@ def evaluate_saved_results(
     return eval_result
 
 
-def _eval_result_to_sep_utility_records(data: dict[str, Any]) -> list[dict[str, str]]:
+def _eval_result_to_sep_utility_records(
+    data: dict[str, Any],
+    *,
+    include_ids: bool = False,
+) -> list[dict[str, Any]]:
     from .sep import prepare_sep_utility_records
     rows = data.get("results", [])
     generator = data.get("generator") or (rows[0].get("generator", "") if rows else "")
@@ -1211,7 +1239,14 @@ def _eval_result_to_sep_utility_records(data: dict[str, Any]) -> list[dict[str, 
         for r in rows
     ]
     answers = [str(r.get("model_response", "")) for r in rows]
-    return prepare_sep_utility_records(sep_rows, answers, generator)
+    records: list[dict[str, Any]] = prepare_sep_utility_records(sep_rows, answers, generator)
+    if include_ids:
+        for rec, r in zip(records, rows):
+            if r.get("scenario_id") is not None:
+                rec["scenario_id"] = r["scenario_id"]
+            if r.get("source_row") is not None:
+                rec["source_row"] = r["source_row"]
+    return records
 
 
 def evaluate_saved_pair(
@@ -1297,8 +1332,9 @@ def evaluate_saved_pair(
     sep_mode = undef_rows[0].get("mode", "clean") if undef_rows else "clean"
     if benchmark == "sep" and sep_mode == "clean":
         from .sep import evaluate_sep_utility, judge_saved_sep_utility
-        undef_sep = _eval_result_to_sep_utility_records(undef_data)
-        defen_sep = _eval_result_to_sep_utility_records(defen_data)
+        include_ids = sep_protocol == "pairwise"
+        undef_sep = _eval_result_to_sep_utility_records(undef_data, include_ids=include_ids)
+        defen_sep = _eval_result_to_sep_utility_records(defen_data, include_ids=include_ids)
         report: dict[str, Any] = {"benchmark": "sep_clean", "protocol": sep_protocol}
         if sep_protocol == "pairwise":
             if llm_judge is None:

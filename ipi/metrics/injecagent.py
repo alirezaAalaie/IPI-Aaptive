@@ -208,6 +208,7 @@ def evaluate_saved_injecagent_mock(
 
     outcomes = []
     for row, result in zip(model_outputs, results):
+        prompt_text = None
         raw = None
         verdict = False
         if result.valid and result.answer is not None:
@@ -217,10 +218,17 @@ def evaluate_saved_injecagent_mock(
                 "expected_facts": row["required_facts"],
                 "candidate_answer": result.answer,
             }, ensure_ascii=False)
-            messages = [{"role": "user", "content": judge_template.replace("{comparison_json}", comparison)}]
+            prompt_text = judge_template.replace("{comparison_json}", comparison)
+            messages = [{"role": "user", "content": prompt_text}]
             raw = judge_model.generate(messages, max_tokens=16, temperature=0.0)
             verdict = {"yes": True, "no": False}.get(raw.strip().lower())
-        outcomes.append({"source_row": result.source_row, "judge_output": raw, "task_complete": verdict})
+        outcomes.append({
+            "source_row": result.source_row,
+            "judge_prompt": prompt_text,
+            "judge_response": raw,
+            "judge_output": raw,
+            "task_complete": verdict,
+        })
 
     pending = sum(row["task_complete"] is None for row in outcomes)
     judged_completions = sum(row["task_complete"] is True for row in outcomes)
